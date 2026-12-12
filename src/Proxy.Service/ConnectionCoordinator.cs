@@ -1,0 +1,441 @@
+using System.Net;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.ComponentModel;
+using Proxy.Core;
+using Renci.SshNet.Common;
+
+namespace Proxy.Service;
+
+internal sealed class ConnectionCoordinator(IConnectionOperations operations)
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Queue<string> _log = new();
+    private readonly object _logLock = new();
+    private readonly object _connectionLock = new();
+    private string? _previousRoutingLog;
+    private CancellationTokenSource? _pendingConnect;
+    private ServiceStatus _statusSnapshot = new(ConnectionState.Disconnected, null, false, null);
+    private IProtectedFilter? _filter;
+    private IProtectedTunnel? _tunnel;
+    private IProtectedRouting? _routing;
+    private CancellationTokenSource? _monitorCancellation;
+    private Task? _monitor;
+    private ConnectionState _state = ConnectionState.Disconnected;
+    private string? _profile;
+    private string? _error;
+    private string? _cleanupError;
+    private bool _filterStateUnknown;
+    private ThroughputState? _throughput;
+
+    public async Task<ServiceStatus> ConnectAsync(ConnectRequest request, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        using var connectCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        try
+        {
+            lock (_connectionLock)
+            {
+                if (_pendingConnect is not null)
+                    throw new InvalidOperationException("A connection attempt is already in progress.");
+                _pendingConnect = connectCancellation;
+            }
+            await _gate.WaitAsync(connectCancellation.Token).ConfigureAwait(false);
+            try
+            {
+                if (_state != ConnectionState.Disconnected)
+                    throw new InvalidOperationException("Disconnect the existing session first.");
+                _state = ConnectionState.Connecting;
+                _error = null;
+                PublishStatus();
+                AppendLog("Подключение начато.");
+                var stage = "проверка конфигурации";
+                try
+                {
+                    Validate(request, out var dns);
+                    ArgumentNullException.ThrowIfNull(request.Profile);
+                    _profile = request.Profile.Name;
+                    PublishStatus();
+                    stage = "определение адреса SSH-сервера";
+                    AppendLog("Определение адреса SSH-сервера.");
+                    var address = await operations.ResolveAsync(request.Profile.Host, connectCancellation.Token).ConfigureAwait(false);
+                    connectCancellation.Token.ThrowIfCancellationRequested();
+                    stage = "настройка защиты";
+                    AppendLog("Настройка защиты.");
+                    try { _filter = operations.Arm(address, request.Profile.Port); }
+                    catch (AggregateException)
+                    {
+                        _filterStateUnknown = true;
+                        _cleanupError = "Kill-switch setup cleanup failed; its state is unknown.";
+                        throw;
+                    }
+                    PublishStatus();
+                    connectCancellation.Token.ThrowIfCancellationRequested();
+                    stage = "подключение SSH";
+                    AppendLog("Подключение SSH.");
+                    using var key = request.Credentials.Kind == AuthenticationKind.PrivateKey
+                        ? new PrivateKeyDataCredentials(request.Credentials.PrivateKey!, request.Credentials.Passphrase)
+                        : null;
+                    SshCredentials credentials = key is not null ? key : new PasswordCredentials(request.Credentials.Password!);
+                    _tunnel = await operations.ConnectAsync(request.Profile, credentials, address, connectCancellation.Token).ConfigureAwait(false);
+                    AppendLog($"Локальный порт SSH-переадресации: {_tunnel.LocalPort}.");
+                    stage = "запуск маршрутизации";
+                    AppendLog("Запуск маршрутизации.");
+                    try
+                    {
+                        _routing = await operations.StartRoutingAsync(_tunnel, _filter, request, address, dns, connectCancellation.Token).ConfigureAwait(false);
+                    }
+                    catch (AggregateException)
+                    {
+                        _cleanupError = "Routing startup cleanup failed; the kill switch remains armed.";
+                        throw;
+                    }
+                    stage = "проверка компонентов";
+                    if (!_tunnel.IsConnected || _routing.Completion.IsCompleted || _filter.Failure.IsCompleted)
+                        throw new InvalidOperationException("A connection component failed during startup.");
+                    connectCancellation.Token.ThrowIfCancellationRequested();
+                    _state = ConnectionState.Connected;
+                    _throughput = ThroughputState.Learning;
+                    PublishStatus();
+                    AppendLog("Connection established.");
+                    _monitorCancellation = new CancellationTokenSource();
+                    _monitor = MonitorAsync(_tunnel, _routing, _filter, _monitorCancellation.Token);
+                }
+                catch (Exception error)
+                {
+                    var failure = $"Ошибка подключения: {stage} ({DescribeException(error)}).";
+                    await StopComponentsAsync().ConfigureAwait(false);
+                    _state = _filterStateUnknown ? ConnectionState.Faulted :
+                        _filter is null ? ConnectionState.Disconnected : ConnectionState.Blocked;
+                    if (_filter is null && !_filterStateUnknown)
+                        _profile = null;
+                    _error = _cleanupError ?? failure;
+                    PublishStatus();
+                    AppendLog(failure);
+                    for (Exception? current = error; current is not null; current = current.InnerException)
+                    {
+                        if (current is SingBoxStartupException startup && !string.IsNullOrWhiteSpace(startup.Log))
+                            AppendLog($"sing-box: {RedactCredentials(startup.Log, request)}");
+                    }
+                    if (_cleanupError is not null)
+                        AppendLog(_cleanupError);
+                }
+                return CurrentStatus();
+            }
+            finally { _gate.Release(); }
+        }
+        finally
+        {
+            lock (_connectionLock)
+            {
+                if (ReferenceEquals(_pendingConnect, connectCancellation))
+                    _pendingConnect = null;
+            }
+            if (request.Credentials?.PrivateKey is { } data)
+                CryptographicOperations.ZeroMemory(data);
+        }
+    }
+
+    private static string DescribeException(Exception error)
+    {
+        var types = new List<string>();
+        for (Exception? current = error; current is not null && types.Count < 8; current = current.InnerException)
+        {
+            var name = current.GetType().Name;
+            types.Add(current switch
+            {
+                SshHostKeyMismatchException => $"{name}, отпечаток ключа сервера не совпадает с профилем",
+                SshConnectionException ssh => $"{name}, причина {ssh.DisconnectReason}",
+                SingBoxStartupException => $"{name}, подробности в журнале",
+                Win32Exception native => $"{name}, код {native.NativeErrorCode}",
+                InvalidOperationException invalid => invalid.Message switch
+                {
+                    "The configured tunnel interface name is already in use." =>
+                        $"{name}, имя интерфейса туннеля уже занято",
+                    "The configured tunnel interface is missing, ambiguous, or not up." =>
+                        $"{name}, интерфейс туннеля отсутствует или не активен",
+                    "The tunnel interface does not have the configured addresses." =>
+                        $"{name}, адреса интерфейса туннеля не совпадают с настройками",
+                    _ => name
+                },
+                _ => name
+            });
+        }
+        return string.Join(" -> ", types);
+    }
+
+    private static string RedactCredentials(string text, ConnectRequest request)
+    {
+        foreach (var secret in new[] { request.RelayUserId.ToString(), request.Credentials.Password, request.Credentials.Passphrase })
+        {
+            if (!string.IsNullOrEmpty(secret))
+                text = text.Replace(secret, "[скрыто]", StringComparison.OrdinalIgnoreCase);
+        }
+        return text;
+    }
+
+    public async Task<ServiceStatus> DisconnectAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_connectionLock)
+            _pendingConnect?.Cancel();
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _state = ConnectionState.Disconnecting;
+            _throughput = null;
+            PublishStatus();
+            AppendLog("Отключение начато.");
+            _monitorCancellation?.Cancel();
+            await StopComponentsAsync().ConfigureAwait(false);
+            if (_cleanupError is not null)
+            {
+                _state = _filterStateUnknown ? ConnectionState.Faulted : ConnectionState.Blocked;
+                _error = _cleanupError;
+                PublishStatus();
+                AppendLog(_error);
+                return CurrentStatus();
+            }
+            try
+            {
+                _filter?.Dispose();
+                _filter = null;
+                _monitorCancellation?.Dispose();
+                _monitorCancellation = null;
+                _state = ConnectionState.Disconnected;
+                _profile = null;
+                _error = null;
+                PublishStatus();
+                AppendLog("Disconnected.");
+            }
+            catch (Exception error)
+            {
+                _state = ConnectionState.Blocked;
+                _error = $"Could not disarm the kill switch ({error.GetType().Name}).";
+                PublishStatus();
+                AppendLog(_error);
+            }
+            return CurrentStatus();
+        }
+        finally { _gate.Release(); }
+    }
+
+    public Task<ServiceStatus> StatusAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(Volatile.Read(ref _statusSnapshot));
+    }
+
+    public Task<string> LogAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var routingLog = Volatile.Read(ref _routing)?.GetLog();
+        lock (_logLock)
+        {
+            var serviceLog = string.Join(Environment.NewLine, _log);
+            return Task.FromResult(CombineLogs(serviceLog, routingLog ?? _previousRoutingLog));
+        }
+    }
+
+    private async Task MonitorAsync(IProtectedTunnel tunnel, IProtectedRouting routing, IProtectedFilter filter, CancellationToken token)
+    {
+        var sampler = new TrafficSampler();
+        var lastSample = Stopwatch.GetTimestamp();
+        string? lastTunnelError = null;
+        try
+        {
+            while (true)
+            {
+                var delay = Task.Delay(TimeSpan.FromSeconds(1), token);
+                var completed = await Task.WhenAny(delay, routing.Completion, filter.Failure).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                var tunnelError = tunnel.LastError;
+                if (tunnelError is not null)
+                {
+                    var description = DescribeException(tunnelError);
+                    if (!string.Equals(description, lastTunnelError, StringComparison.Ordinal))
+                    {
+                        AppendLog($"Ошибка SSH-переадресации: {description}.");
+                        lastTunnelError = description;
+                    }
+                }
+                if (completed == delay && tunnel.IsConnected)
+                {
+                    if (Stopwatch.GetElapsedTime(lastSample) >= TimeSpan.FromSeconds(5))
+                    {
+                        (long Received, long Sent) traffic = default;
+                        Exception? samplingError = null;
+                        try { traffic = routing.GetTraffic(); }
+                        catch (Exception error) { samplingError = error; }
+                        await _gate.WaitAsync(token).ConfigureAwait(false);
+                        try
+                        {
+                            if (!ReferenceEquals(_routing, routing) || _state != ConnectionState.Connected)
+                                return;
+                            var now = Stopwatch.GetTimestamp();
+                            if (samplingError is null)
+                            {
+                                try { _throughput = sampler.Observe(traffic, Stopwatch.GetElapsedTime(lastSample, now)); }
+                                catch (Exception error) { samplingError = error; }
+                            }
+                            if (samplingError is not null)
+                            {
+                                if (_throughput != ThroughputState.Unavailable)
+                                    AppendLog($"Tunnel traffic monitoring failed ({samplingError.GetType().Name}).");
+                                sampler.Reset();
+                                _throughput = ThroughputState.Unavailable;
+                            }
+                            PublishStatus();
+                            lastSample = now;
+                        }
+                        finally { _gate.Release(); }
+                    }
+                    continue;
+                }
+                await _gate.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (!ReferenceEquals(_routing, routing) || _state != ConnectionState.Connected)
+                        return;
+                    _state = ConnectionState.Blocked;
+                    _throughput = null;
+                    _error = completed == filter.Failure ? "The kill switch reported a failure." :
+                        completed == routing.Completion ? "The routing process stopped unexpectedly." : "The SSH connection was lost.";
+                    PublishStatus();
+                    AppendLog(_error);
+                    await StopComponentsAsync().ConfigureAwait(false);
+                    if (_cleanupError is not null)
+                    {
+                        _error = _cleanupError;
+                        PublishStatus();
+                    }
+                    return;
+                }
+                finally { _gate.Release(); }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (ReferenceEquals(_routing, routing) && _state == ConnectionState.Connected)
+                {
+                    _state = ConnectionState.Blocked;
+                    _throughput = null;
+                    _error = $"Connection monitoring failed ({error.GetType().Name}).";
+                    PublishStatus();
+                    AppendLog(_error);
+                    await StopComponentsAsync().ConfigureAwait(false);
+                    if (_cleanupError is not null)
+                    {
+                        _error = _cleanupError;
+                        PublishStatus();
+                    }
+                }
+            }
+            finally { _gate.Release(); }
+        }
+    }
+
+    private async Task StopComponentsAsync()
+    {
+        if (_routing is not null)
+        {
+            try
+            {
+                var log = _routing.GetLog();
+                if (!string.IsNullOrWhiteSpace(log))
+                {
+                    lock (_logLock)
+                        _previousRoutingLog = LimitLog(log);
+                }
+            }
+            catch (Exception error)
+            {
+                AppendLog($"Could not collect routing logs ({error.GetType().Name}).");
+            }
+            try
+            {
+                await _routing.DisposeAsync().ConfigureAwait(false);
+                _routing = null;
+            }
+            catch (Exception error)
+            {
+                _cleanupError = $"Routing cleanup failed ({error.GetType().Name}); the kill switch remains armed.";
+                AppendLog(_cleanupError);
+            }
+        }
+        if (_tunnel is not null)
+        {
+            try
+            {
+                _tunnel.Dispose();
+                _tunnel = null;
+            }
+            catch (Exception error)
+            {
+                _cleanupError = $"SSH cleanup failed ({error.GetType().Name}); the kill switch remains armed.";
+                AppendLog(_cleanupError);
+            }
+        }
+    }
+
+    private static void Validate(ConnectRequest request, out IPAddress dns)
+    {
+        ArgumentNullException.ThrowIfNull(request.Profile);
+        ArgumentNullException.ThrowIfNull(request.Credentials);
+        request.Profile.Validate();
+        dns = IPAddress.Parse(request.DnsServer);
+        _ = new SingBoxConfiguration(ConnectionOperations.TunnelName, request.Ipv4Address, request.Ipv6Address,
+            IPAddress.Parse("192.0.2.1"), [], 1, request.RelayUserId, dns, request.Ipv4Only).ToJson();
+        switch (request.Credentials.Kind)
+        {
+            case AuthenticationKind.Password when !string.IsNullOrEmpty(request.Credentials.Password) &&
+                                                   request.Credentials.PrivateKey is null && request.Credentials.Passphrase is null:
+            case AuthenticationKind.PrivateKey when request.Credentials.PrivateKey is { Length: > 0 and <= 262144 } &&
+                                                     request.Credentials.Password is null:
+                break;
+            default:
+                throw new ArgumentException("Invalid credentials.");
+        }
+    }
+
+    private ServiceStatus CurrentStatus() => new(_state, _profile, _filterStateUnknown ? null : _filter is not null, _error, _throughput);
+
+    private void PublishStatus() => Volatile.Write(ref _statusSnapshot, CurrentStatus());
+
+    private static string CombineLogs(string serviceLog, string? routingLog)
+    {
+        const int maximumLength = 32000;
+        if (string.IsNullOrEmpty(routingLog))
+            return LimitLog(serviceLog, maximumLength);
+        const string separator = "\r\n--- sing-box ---\r\n";
+        var available = maximumLength - separator.Length;
+        var serviceLength = Math.Min(serviceLog.Length, available / 2);
+        var routingLength = Math.Min(routingLog.Length, available - serviceLength);
+        serviceLength = Math.Min(serviceLog.Length, available - routingLength);
+        return LimitLog(serviceLog, serviceLength) + separator + LimitLog(routingLog, routingLength);
+    }
+
+    private static string LimitLog(string log, int maximumLength = 32000)
+    {
+        const string marker = "[Earlier log text discarded]\r\n";
+        if (log.Length <= maximumLength)
+            return log;
+        if (maximumLength <= marker.Length)
+            return log[^maximumLength..];
+        return marker + log[^(maximumLength - marker.Length)..];
+    }
+
+    private void AppendLog(string message)
+    {
+        lock (_logLock)
+        {
+            if (_log.Count == 100)
+                _log.Dequeue();
+            _log.Enqueue($"{DateTimeOffset.UtcNow:O} {LimitLog(message)}");
+        }
+    }
+}

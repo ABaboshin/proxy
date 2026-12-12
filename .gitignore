@@ -1,0 +1,6 @@
+**/bin/
+**/obj/
+.vs/
+.wix/
+artifacts/
+packaging/connection.json

@@ -1,0 +1,63 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Proxy" Manufacturer="Proxy" Version="1.0.12" UpgradeCode="2f32da3f-7519-4bb3-bc72-65da2c7210b6" Language="1049" Codepage="1251" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="Установлена более новая версия Proxy." />
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Proxy">
+        <Directory Id="SERVICEDIR" Name="service" />
+        <Directory Id="TRAYDIR" Name="tray" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Component Id="ServiceExecutable" Directory="SERVICEDIR" Bitness="always64">
+      <File Id="ServiceExe" Source="$(var.ServiceDir)\Proxy.Service.exe" KeyPath="yes" />
+      <ServiceInstall Name="ProxyService" DisplayName="Proxy Service" Description="Управляет защищённым SSH-подключением Proxy." Type="ownProcess" Start="auto" ErrorControl="normal" Vital="yes" />
+      <ServiceControl Name="ProxyService" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Proxy" Name="TrayDirectory" Type="string" Value="[TRAYDIR]" />
+      <RegistryValue Root="HKLM" Key="Software\Proxy" Name="ProfileInstallationId" Type="string" Value="[ProductCode]|[Date]|[Time]" />
+    </Component>
+
+    <Component Id="BundledConfiguration" Directory="TRAYDIR" Bitness="always64">
+      <RemoveFile Id="RemoveOldBundledConfiguration" Name="connection.json" On="install" />
+      <File Id="BundledConfigurationFile" Source="$(var.TrayDir)\connection.json" KeyPath="yes" />
+    </Component>
+
+    <Component Id="TrayExecutable" Directory="TRAYDIR" Bitness="always64">
+      <File Id="TrayExe" Source="$(var.TrayDir)\Proxy.Tray.exe" KeyPath="yes">
+        <Shortcut Id="TrayShortcut" Directory="ProgramMenuFolder" Name="Proxy" WorkingDirectory="TRAYDIR" />
+      </File>
+      <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Proxy.Tray" Type="string" Value="&quot;[TRAYDIR]Proxy.Tray.exe&quot;" />
+    </Component>
+
+    <SetProperty Id="WixUnelevatedShellExecTarget" Value="[#TrayExe]"
+                 Before="LaunchProxyTray" Sequence="execute" Condition="NOT Installed AND UILevel &gt;= 3" />
+    <CustomAction Id="LaunchProxyTray" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixUnelevatedShellExec" Execute="immediate" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="LaunchProxyTray" After="InstallFinalize" Condition="NOT Installed AND UILevel &gt;= 3" />
+    </InstallExecuteSequence>
+
+    <ComponentGroup Id="ServiceFiles" Directory="SERVICEDIR">
+      <Files Include="$(var.ServiceDir)\**">
+        <Exclude Files="$(var.ServiceDir)\Proxy.Service.exe" />
+        <Exclude Files="$(var.ServiceDir)\**.pdb" />
+      </Files>
+    </ComponentGroup>
+    <ComponentGroup Id="TrayFiles" Directory="TRAYDIR">
+      <Files Include="$(var.TrayDir)\**">
+        <Exclude Files="$(var.TrayDir)\Proxy.Tray.exe" />
+        <Exclude Files="$(var.TrayDir)\connection.json" />
+        <Exclude Files="$(var.TrayDir)\**.pdb" />
+      </Files>
+    </ComponentGroup>
+    <Feature Id="Main" Title="Proxy">
+      <ComponentRef Id="ServiceExecutable" />
+      <ComponentRef Id="TrayExecutable" />
+      <ComponentRef Id="BundledConfiguration" />
+      <ComponentGroupRef Id="ServiceFiles" />
+      <ComponentGroupRef Id="TrayFiles" />
+    </Feature>
+  </Package>
+</Wix>

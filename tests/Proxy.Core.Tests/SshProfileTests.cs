@@ -1,0 +1,108 @@
+using System.Net;
+using System.Reflection;
+using Proxy.Core;
+using Renci.SshNet;
+
+namespace Proxy.Core.Tests;
+
+public class SshProfileTests
+{
+    private static readonly string Fingerprint = "SHA256:" + new string('A', 43);
+    private static SshProfile ValidProfile() => new("Home", "example.com", 22, "user", Fingerprint);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(65536)]
+    public void RejectsInvalidSshPort(int port) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => (ValidProfile() with { Port = port }).Validate());
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(65536)]
+    public void RejectsInvalidRelayPort(int port) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => (ValidProfile() with { RelayPort = port }).Validate());
+
+    [Fact]
+    public void RejectsMissingHostKey() =>
+        Assert.Throws<ArgumentException>(() => (ValidProfile() with { HostKeyFingerprint = "" }).Validate());
+
+    [Fact]
+    public void CredentialsDoNotIncludeSecretsInTheirStringRepresentation()
+    {
+        Assert.DoesNotContain("secret", new PasswordCredentials("secret").ToString());
+        Assert.DoesNotContain("secret", new PrivateKeyCredentials("key", "secret").ToString());
+    }
+
+    [Fact]
+    public async Task CanceledConnectDoesNotRegisterAForwardOnAnUnopenedSession()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            SshTunnel.ConnectToAddressAsync(ValidProfile(), new PasswordCredentials("password"),
+                IPAddress.Parse("203.0.113.1"), cancellation.Token));
+    }
+
+    [Fact]
+    public async Task ForwardIsRegisteredOnlyAfterSshConnectCompletes()
+    {
+        var client = DispatchProxy.Create<ISshClient, RecordingSshClient>();
+        var recording = (RecordingSshClient)client;
+        using var forward = new RecordingForward(recording.Events);
+
+        var starting = SshTunnel.ConnectAndStartForwardAsync(client, forward, CancellationToken.None);
+        Assert.Equal(["connect"], recording.Events);
+        recording.Connected.SetResult();
+        await starting;
+        Assert.Equal(["connect", "attach", "start"], recording.Events);
+    }
+
+    public class RecordingSshClient : DispatchProxy
+    {
+        public readonly List<string> Events = [];
+        public readonly TaskCompletionSource Connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args) => method?.Name switch
+        {
+            nameof(ISshClient.ConnectAsync) => Connect(),
+            nameof(ISshClient.AddForwardedPort) => Attach(),
+            _ => throw new NotSupportedException(method?.Name)
+        };
+
+        private Task Connect()
+        {
+            Events.Add("connect");
+            return Connected.Task;
+        }
+
+        private object? Attach()
+        {
+            if (!Connected.Task.IsCompletedSuccessfully)
+                throw new InvalidOperationException("SSH is not connected.");
+            Events.Add("attach");
+            return null;
+        }
+    }
+
+    private sealed class RecordingForward(List<string> events)
+        : ForwardedPortLocal("127.0.0.1", 0, "127.0.0.1", 18080)
+    {
+        public override void Start() => events.Add("start");
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("::1")]
+    [InlineData("0.0.0.0")]
+    [InlineData("::")]
+    public void RejectsLocalSshEndpointsForRouting(string address)
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        Assert.Throws<ArgumentException>(() =>
+        {
+            _ = SshTunnel.ConnectToAddressAsync(
+                ValidProfile(), new PasswordCredentials("password"), IPAddress.Parse(address), cancellation.Token);
+        });
+    }
+}
