@@ -4,3 +4,12 @@
 .wix/
 artifacts/
 packaging/connection.json
+android/.gradle/
+android/local.properties
+android/connection.json
+android/app/build/
+android/app/libs/libbox.aar
+android/app/libs/libbox-sources.jar
+android/app/libs/sing-box.LICENSE
+android/app/libs/GPL-3.0.txt
+config.json

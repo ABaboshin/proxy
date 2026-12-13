@@ -2,7 +2,8 @@
 
 This repository contains an SSH tunnel, a Windows sing-box routing session,
 an experimental session-scoped kill switch, a Windows service, a Russian tray
-application, and MSI build scripts. It is not yet a verified privacy tool.
+application, MSI build scripts, and an Android application. It is not yet a
+verified privacy tool.
 
 The transport supports password and private-key authentication, requires an
 OpenSSH-format SHA-256 host-key fingerprint, and forwards a local loopback port
@@ -178,6 +179,62 @@ memory. If the service cannot be reached, copying the log uses that copy with
 its timestamp and an explicit warning; it may be incomplete.
 The copied log reserves space for service events even when sing-box is busy;
 it includes the local SSH forwarding port and sanitized SSH error types.
+
+## Android
+
+The Android application targets Android 14 and later. It uses Android's VPN
+permission for system-wide routing and shows Android's VPN key while the VPN
+is active. The app provides Russian notifications, profile editing, a
+connection log, and warnings for sustained low throughput relative to the
+recent observed baseline. Warnings require sufficient previous traffic and
+are not proof of intentional throttling.
+
+The app connects to the same loopback VLESS relay through SSH, verifies the
+configured SSH host-key fingerprint, and supports passwords and embedded
+private-key contents. Bouncy Castle supplies JSch's Ed25519 and Curve25519
+implementations on Android, which does not load the Java-version-specific
+classes from JSch's multi-release JAR. Host-key verification remains mandatory.
+SSH failures are described in Russian without copying raw exception messages
+or credentials into the log. Conventional DNS is sent directly, unencrypted, to the
+configured DNS server; it is not private from the local network or DNS
+provider. Unexpected connection failure disconnects the VPN and permits
+ordinary networking. There is no kill switch or always-on VPN support.
+
+By default the build embeds `packaging\connection.json`. For Android key
+authentication use `"authentication": "PrivateKey"` and the complete
+private key as a JSON string in `"privateKey"`; a Windows `privateKeyPath`
+cannot be used on Android. Optionally provide `"passphrase"`. Alternatively,
+set `-PconnectionFile=C:\path\to\connection.json` when building. After an APK
+update, the bundled configuration replaces all profiles edited on the device.
+Profile names must be unique.
+
+**The APK and app-private profile storage contain the configured credentials
+in plaintext.** Anyone with the APK can extract them. Keep APKs and source
+configuration private. Android notification permission can be denied, in
+which case alerts cannot be displayed.
+
+To build on Windows, install JDK 17, Android SDK platform 34 and build-tools
+34.0.0, Android NDK r27c, Go 1.26, and the `gomobile` and `gobind` tools from
+`github.com/sagernet/gomobile` version `v0.1.12`. Set `JAVA_HOME`,
+`ANDROID_HOME` and `ANDROID_NDK_HOME`, and put the Go tools on `PATH`. Obtain
+sing-box source at commit `45705f2fd5aaece9b64ee55802b5ec04e658c6a0`, then run:
+
+```powershell
+.\android\build-libbox.ps1 -SingBoxSource C:\path\to\sing-box
+Set-Location .\android
+.\gradlew.bat testDebugUnitTest assembleDebug
+```
+
+The generated debug APK is `android\app\build\outputs\apk\debug\app-debug.apk`.
+It uses the Android debug signing key and is not suitable for stable
+distribution. Use a securely held, user-controlled release signing key for
+updates. The native library includes ARM64 and x86-64, not 32-bit devices.
+
+The APK includes sing-box (GPL-3.0-or-later), JSch, Bouncy Castle, and their dependencies;
+the build embeds the project, sing-box, JSch, and Bouncy Castle license texts. Distributors
+must include any additional applicable dependency notices and comply with
+corresponding-source requirements, including for the exact native build;
+the debug build is not a complete distribution-compliance bundle.
 On reconnect, the service waits up to 30 seconds for an existing tunnel
 interface name to be released. It does not reuse or delete an occupied adapter.
 
