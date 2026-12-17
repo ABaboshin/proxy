@@ -1,14 +1,12 @@
 package io.github.ababoshin.proxy
 
 import android.content.Context
-import android.content.pm.PackageManager
 
 internal class ProfileRepository(private val context: Context) {
     private val preferences = context.getSharedPreferences("profiles", Context.MODE_PRIVATE)
 
     fun load(): List<ConnectionProfile> {
-        val packageInfo = context.packageManager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-        val installation = packageInfo.lastUpdateTime
+        val installation = installationTime()
         val saved = preferences.getString("profiles", null)
         if (saved != null && preferences.getLong("installation", -1) == installation) {
             return ConnectionProfile.readAll(saved)
@@ -21,12 +19,14 @@ internal class ProfileRepository(private val context: Context) {
     }
 
     fun save(profiles: List<ConnectionProfile>) {
-        val installation = context.packageManager.getPackageInfo(
-            context.packageName, PackageManager.PackageInfoFlags.of(0)
-        ).lastUpdateTime
+        val installation = installationTime()
         check(preferences.edit().putString("profiles", ConnectionProfile.writeAll(profiles))
             .putLong("installation", installation).commit()) {
             "Не удалось сохранить профили."
         }
     }
+
+    @Suppress("DEPRECATION")
+    private fun installationTime(): Long =
+        context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
 }

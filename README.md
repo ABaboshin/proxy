@@ -182,7 +182,8 @@ it includes the local SSH forwarding port and sanitized SSH error types.
 
 ## Android
 
-The Android application targets Android 14 and later. It uses Android's VPN
+The Android application supports Android 12 and later (API 31+, ARM64 and
+x86-64), while retaining target SDK 34. It uses Android's VPN
 permission for system-wide routing and shows Android's VPN key while the VPN
 is active. The app provides Russian notifications, profile editing, a
 connection log, and warnings for sustained low throughput relative to the
@@ -210,8 +211,9 @@ Profile names must be unique.
 
 **The APK and app-private profile storage contain the configured credentials
 in plaintext.** Anyone with the APK can extract them. Keep APKs and source
-configuration private. Android notification permission can be denied, in
-which case alerts cannot be displayed.
+configuration private. On Android 13 and later, notification permission can
+be denied, in which case alerts cannot be displayed. Android 12 does not
+require this runtime permission; notification settings can still suppress alerts.
 
 To build on Windows, install JDK 17, Android SDK platform 34 and build-tools
 34.0.0, Android NDK r27c, Go 1.26, and the `gomobile` and `gobind` tools from
