@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.IO.Pipes;
 using System.ComponentModel;
 using System.Security.AccessControl;
@@ -14,6 +15,17 @@ namespace Proxy.Core.Tests;
 public class ConnectionCoordinatorTests
 {
     [Fact]
+    public async Task BackgroundInterfaceCleanupMessagesRemainAvailableWhileDisconnected()
+    {
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        const string message = "Не удалось удалить неиспользуемые интерфейсы туннеля (Win32Exception, код 5).";
+        await Task.Run(() => operations.Report(message));
+        Assert.Contains(message, await coordinator.LogAsync(CancellationToken.None));
+        Assert.Equal(ConnectionState.Disconnected, (await coordinator.StatusAsync(CancellationToken.None)).State);
+    }
+
+    [Fact]
     public async Task ConnectAndExplicitDisconnectDisposeInSafeOrder()
     {
         var operations = new FakeOperations();
@@ -23,6 +35,87 @@ public class ConnectionCoordinatorTests
         Assert.True(connected.KillSwitchArmed);
         Assert.Equal(ConnectionState.Disconnected, (await coordinator.DisconnectAsync(CancellationToken.None)).State);
         Assert.Equal(["resolve", "arm", "ssh", "route", "stop-route", "stop-ssh", "disarm"], operations.Events);
+        var log = await coordinator.LogAsync(CancellationToken.None);
+        Assert.Contains($"Версия службы Proxy: {typeof(ConnectionCoordinator).Assembly.GetName().Version}", log);
+        Assert.Contains("203.0.113.1:22", log);
+        Assert.Contains("аутентификация — пароль", log);
+        Assert.Contains("DNS=1.1.1.1 напрямую", log);
+        Assert.Contains("172.29.0.1/30", log);
+        Assert.Matches(@"Этап «подключение SSH» завершён за \d+ мс", log);
+        Assert.Contains("защита выключена", log);
+        Assert.DoesNotContain("password", log);
+    }
+
+    [Fact]
+    public async Task ProfileLabelIsSingleLineAndRedacted()
+    {
+        var request = Request();
+        request = request with { Profile = request.Profile with { Name = $"test {request.Credentials.Password}\r\nprofile" } };
+        var coordinator = new ConnectionCoordinator(new FakeOperations());
+        await coordinator.ConnectAsync(request, CancellationToken.None);
+        var log = await coordinator.LogAsync(CancellationToken.None);
+        Assert.Contains("Профиль: «test [скрыто] profile».", log);
+        Assert.DoesNotContain(request.Credentials.Password!, log);
+        await coordinator.DisconnectAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task FailureDetailsAreVisibleBeforeSlowCleanupCompletes()
+    {
+        var operations = new FakeOperations();
+        operations.Tunnel.Connected = false;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        operations.Routing.HoldStop = release;
+        var coordinator = new ConnectionCoordinator(operations);
+        var connecting = coordinator.ConnectAsync(Request(), CancellationToken.None);
+        try
+        {
+            var log = await coordinator.LogAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(connecting.IsCompleted);
+            Assert.Contains("Ошибка подключения: проверка компонентов", log);
+            Assert.Contains("SSH=отключён", log);
+            Assert.Matches(@"прерван через \d+ мс; с начала подключения: \d+ мс; отмена запрошена: нет", log);
+            Assert.True(log.IndexOf("Ошибка подключения:", StringComparison.Ordinal) <
+                log.IndexOf("Остановка маршрутизации;", StringComparison.Ordinal));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await connecting;
+            await coordinator.DisconnectAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task AllAggregateFailureBranchesAreLoggedWithoutRawExceptionMessagesOrSecrets()
+    {
+        var request = Request();
+        var operations = new FakeOperations
+        {
+            RoutingError = new AggregateException(
+                new Win32Exception(5, "private credential"),
+                new SingBoxStartupException($"startup: {request.Credentials.Password} {request.RelayUserId}", 42))
+        };
+        var coordinator = new ConnectionCoordinator(operations);
+        await coordinator.ConnectAsync(request, CancellationToken.None);
+        var log = await coordinator.LogAsync(CancellationToken.None);
+        Assert.Contains("Win32Exception, код 5", log);
+        Assert.Contains("код завершения 42", log);
+        Assert.Contains("startup: [скрыто] [скрыто]", log);
+        Assert.DoesNotContain("private credential", log);
+        Assert.DoesNotContain(request.Credentials.Password!, log);
+        Assert.DoesNotContain(request.RelayUserId.ToString(), log);
+        await coordinator.DisconnectAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task SocketFailuresIncludeTheSafeSystemErrorCode()
+    {
+        var operations = new FakeOperations { SshError = new SocketException(10061) };
+        var coordinator = new ConnectionCoordinator(operations);
+        await coordinator.ConnectAsync(Request(), CancellationToken.None);
+        Assert.Contains("SocketException, ConnectionRefused, код 10061", await coordinator.LogAsync(CancellationToken.None));
+        await coordinator.DisconnectAsync(CancellationToken.None);
     }
 
     [Fact]
@@ -219,6 +312,7 @@ public class ConnectionCoordinatorTests
         Assert.Contains("routing process", status.Error);
         Assert.DoesNotContain("disarm", operations.Events);
         await coordinator.DisconnectAsync(CancellationToken.None);
+        Assert.Contains("Код завершения sing-box: 0", await coordinator.LogAsync(CancellationToken.None));
     }
 
     [Fact]
@@ -364,6 +458,8 @@ public class ConnectionCoordinatorTests
 
     private sealed class FakeOperations : IConnectionOperations
     {
+        public event Action<string>? LogMessage;
+        public void Report(string message) => LogMessage?.Invoke(message);
         public readonly List<string> Events = [];
         public bool FailSsh;
         public Exception? SshError;

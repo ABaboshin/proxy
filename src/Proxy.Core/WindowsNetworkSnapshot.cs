@@ -3,7 +3,6 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.ComponentModel;
-using System.Diagnostics;
 
 namespace Proxy.Core;
 
@@ -16,7 +15,8 @@ internal static class WindowsNetworkSnapshot
         {
             if (adapter.OperationalStatus != OperationalStatus.Up ||
                 adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                string.Equals(adapter.Name, tunnelName, StringComparison.OrdinalIgnoreCase))
+                string.Equals(adapter.Name, tunnelName, StringComparison.OrdinalIgnoreCase) ||
+                TunnelInterfaceName.IsManaged(adapter.Name))
                 continue;
 
             var addresses = adapter.GetIPProperties().UnicastAddresses
@@ -73,26 +73,19 @@ internal static class WindowsNetworkSnapshot
         return (matches[0], GetLuid(matches[0]));
     }
 
-    internal static Task WaitForTunnelNameAvailableAsync(string name, CancellationToken cancellationToken) =>
-        WaitForTunnelNameAvailableAsync(
-            () => NetworkInterface.GetAllNetworkInterfaces()
-                .Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)),
-            TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(250), cancellationToken);
-
-    internal static async Task WaitForTunnelNameAvailableAsync(
-        Func<bool> isInUse, TimeSpan timeout, TimeSpan pollInterval, CancellationToken cancellationToken)
+    internal static void EnsureTunnelNameAvailable(string name, Action<string>? diagnostic = null)
     {
-        var started = Stopwatch.GetTimestamp();
-        while (true)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!isInUse())
-                return;
-            var remaining = timeout - Stopwatch.GetElapsedTime(started);
-            if (remaining <= TimeSpan.Zero)
-                throw new InvalidOperationException("The configured tunnel interface name is already in use.");
-            await Task.Delay(remaining < pollInterval ? remaining : pollInterval, cancellationToken).ConfigureAwait(false);
-        }
+        var matches = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)).ToArray();
+        foreach (var adapter in matches)
+            diagnostic?.Invoke($"Имя «{name}» занято: GUID={adapter.Id}, состояние={adapter.OperationalStatus}, тип={adapter.NetworkInterfaceType}.");
+        EnsureTunnelNameAvailable(() => matches.Length != 0);
+    }
+
+    internal static void EnsureTunnelNameAvailable(Func<bool> isInUse)
+    {
+        if (isInUse())
+            throw new InvalidOperationException("The configured tunnel interface name is already in use.");
     }
 
     private static ulong GetLuid(NetworkInterface adapter)

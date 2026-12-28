@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.ComponentModel;
@@ -7,8 +8,9 @@ using Renci.SshNet.Common;
 
 namespace Proxy.Service;
 
-internal sealed class ConnectionCoordinator(IConnectionOperations operations)
+internal sealed class ConnectionCoordinator
 {
+    private readonly IConnectionOperations operations;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Queue<string> _log = new();
     private readonly object _logLock = new();
@@ -27,6 +29,12 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
     private string? _cleanupError;
     private bool _filterStateUnknown;
     private ThroughputState? _throughput;
+
+    public ConnectionCoordinator(IConnectionOperations operations)
+    {
+        this.operations = operations;
+        operations.LogMessage += AppendLog;
+    }
 
     public async Task<ServiceStatus> ConnectAsync(ConnectRequest request, CancellationToken cancellationToken)
     {
@@ -49,19 +57,31 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                 _error = null;
                 PublishStatus();
                 AppendLog("Подключение начато.");
+                AppendLog($"Версия службы Proxy: {typeof(ConnectionCoordinator).Assembly.GetName().Version}; PID={Environment.ProcessId}; Windows {Environment.OSVersion.Version}.");
+                var started = Stopwatch.GetTimestamp();
+                var stageStarted = started;
                 var stage = "проверка конфигурации";
+                void NextStage(string next, string message)
+                {
+                    AppendLog($"Этап «{stage}» завершён за {Stopwatch.GetElapsedTime(stageStarted).TotalMilliseconds:F0} мс.");
+                    stage = next;
+                    stageStarted = Stopwatch.GetTimestamp();
+                    AppendLog(message);
+                }
                 try
                 {
                     Validate(request, out var dns);
                     ArgumentNullException.ThrowIfNull(request.Profile);
                     _profile = request.Profile.Name;
                     PublishStatus();
-                    stage = "определение адреса SSH-сервера";
-                    AppendLog("Определение адреса SSH-сервера.");
+                    AppendLog(RedactCredentials($"Профиль: «{request.Profile.Name.ReplaceLineEndings(" ")}».", request));
+                    AppendLog($"Параметры: аутентификация — {(request.Credentials.Kind == AuthenticationKind.Password ? "пароль" : "закрытый ключ")}; " +
+                        $"TUN IPv4={request.Ipv4Address}, IPv6={request.Ipv6Address}; сайты — {(request.Ipv4Only ? "только IPv4" : "IPv4 и IPv6")}; DNS={dns} напрямую через UDP/53.");
+                    NextStage("определение адреса SSH-сервера", "Определение адреса SSH-сервера.");
                     var address = await operations.ResolveAsync(request.Profile.Host, connectCancellation.Token).ConfigureAwait(false);
+                    AppendLog($"Выбран адрес SSH-сервера: {new IPEndPoint(address, request.Profile.Port)}.");
                     connectCancellation.Token.ThrowIfCancellationRequested();
-                    stage = "настройка защиты";
-                    AppendLog("Настройка защиты.");
+                    NextStage("настройка защиты", "Настройка защиты.");
                     try { _filter = operations.Arm(address, request.Profile.Port); }
                     catch (AggregateException)
                     {
@@ -69,18 +89,18 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                         _cleanupError = "Kill-switch setup cleanup failed; its state is unknown.";
                         throw;
                     }
+                    AppendLog($"Защита включена; локальных подсетей в обход туннеля: {_filter.LocalNetworks.Count}.");
                     PublishStatus();
                     connectCancellation.Token.ThrowIfCancellationRequested();
-                    stage = "подключение SSH";
-                    AppendLog("Подключение SSH.");
+                    NextStage("подключение SSH", "Подключение SSH.");
                     using var key = request.Credentials.Kind == AuthenticationKind.PrivateKey
                         ? new PrivateKeyDataCredentials(request.Credentials.PrivateKey!, request.Credentials.Passphrase)
                         : null;
                     SshCredentials credentials = key is not null ? key : new PasswordCredentials(request.Credentials.Password!);
                     _tunnel = await operations.ConnectAsync(request.Profile, credentials, address, connectCancellation.Token).ConfigureAwait(false);
                     AppendLog($"Локальный порт SSH-переадресации: {_tunnel.LocalPort}.");
-                    stage = "запуск маршрутизации";
-                    AppendLog("Запуск маршрутизации.");
+                    AppendLog($"SSH подключён; переадресация 127.0.0.1:{_tunnel.LocalPort} → 127.0.0.1:{request.Profile.RelayPort} на сервере.");
+                    NextStage("запуск маршрутизации", "Запуск маршрутизации.");
                     try
                     {
                         _routing = await operations.StartRoutingAsync(_tunnel, _filter, request, address, dns, connectCancellation.Token).ConfigureAwait(false);
@@ -90,7 +110,9 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                         _cleanupError = "Routing startup cleanup failed; the kill switch remains armed.";
                         throw;
                     }
-                    stage = "проверка компонентов";
+                    NextStage("проверка компонентов", "Проверка состояния SSH, маршрутизации и защиты.");
+                    AppendLog($"Компоненты: SSH={(_tunnel.IsConnected ? "подключён" : "отключён")}; " +
+                        $"маршрутизация={_routing.Completion.Status}; монитор защиты={_filter.Failure.Status}.");
                     if (!_tunnel.IsConnected || _routing.Completion.IsCompleted || _filter.Failure.IsCompleted)
                         throw new InvalidOperationException("A connection component failed during startup.");
                     connectCancellation.Token.ThrowIfCancellationRequested();
@@ -98,12 +120,16 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                     _throughput = ThroughputState.Learning;
                     PublishStatus();
                     AppendLog("Connection established.");
+                    AppendLog($"Проверка компонентов завершена; подключение установлено за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс.");
                     _monitorCancellation = new CancellationTokenSource();
                     _monitor = MonitorAsync(_tunnel, _routing, _filter, _monitorCancellation.Token);
                 }
                 catch (Exception error)
                 {
                     var failure = $"Ошибка подключения: {stage} ({DescribeException(error)}).";
+                    AppendLog(failure);
+                    AppendLog($"Этап «{stage}» прерван через {Stopwatch.GetElapsedTime(stageStarted).TotalMilliseconds:F0} мс; " +
+                        $"с начала подключения: {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс; отмена запрошена: {(connectCancellation.IsCancellationRequested ? "да" : "нет")}.");
                     await StopComponentsAsync().ConfigureAwait(false);
                     _state = _filterStateUnknown ? ConnectionState.Faulted :
                         _filter is null ? ConnectionState.Disconnected : ConnectionState.Blocked;
@@ -111,8 +137,8 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                         _profile = null;
                     _error = _cleanupError ?? failure;
                     PublishStatus();
-                    AppendLog(failure);
-                    for (Exception? current = error; current is not null; current = current.InnerException)
+                    AppendLog($"Состояние после ошибки: {_state}; защита: {(_filterStateUnknown ? "неизвестно" : _filter is not null ? "остаётся включённой до явного отключения" : "выключена")}.");
+                    foreach (var current in ExceptionChain(error))
                     {
                         if (current is SingBoxStartupException startup && !string.IsNullOrWhiteSpace(startup.Log))
                             AppendLog($"sing-box: {RedactCredentials(startup.Log, request)}");
@@ -139,15 +165,22 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
     private static string DescribeException(Exception error)
     {
         var types = new List<string>();
-        for (Exception? current = error; current is not null && types.Count < 8; current = current.InnerException)
+        foreach (var current in ExceptionChain(error))
         {
             var name = current.GetType().Name;
             types.Add(current switch
             {
                 SshHostKeyMismatchException => $"{name}, отпечаток ключа сервера не совпадает с профилем",
                 SshConnectionException ssh => $"{name}, причина {ssh.DisconnectReason}",
-                SingBoxStartupException => $"{name}, подробности в журнале",
-                Win32Exception native => $"{name}, код {native.NativeErrorCode}",
+                SshAuthenticationException => $"{name}, сервер отклонил аутентификацию SSH",
+                SingBoxStartupException startup => $"{name}, код завершения {startup.ExitCode?.ToString() ?? "не получен"}, подробности в журнале",
+                SocketException socket => $"{name}, {socket.SocketErrorCode}, код {socket.NativeErrorCode}",
+                Win32Exception native => $"{name}, код {native.NativeErrorCode} ({new Win32Exception(native.NativeErrorCode).Message})",
+                TimeoutException => $"{name}, истекло время ожидания",
+                OperationCanceledException => $"{name}, операция отменена",
+                FileNotFoundException => $"{name}, не найден требуемый файл",
+                UnauthorizedAccessException => $"{name}, недостаточно прав доступа",
+                IOException io => $"{name}, HResult=0x{io.HResult:X8}",
                 InvalidOperationException invalid => invalid.Message switch
                 {
                     "The configured tunnel interface name is already in use." =>
@@ -156,12 +189,36 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                         $"{name}, интерфейс туннеля отсутствует или не активен",
                     "The tunnel interface does not have the configured addresses." =>
                         $"{name}, адреса интерфейса туннеля не совпадают с настройками",
+                    "The tunnel interface identity changed." =>
+                        $"{name}, изменился идентификатор интерфейса туннеля",
+                    "The routing process exited during tunnel verification." =>
+                        $"{name}, sing-box завершился во время проверки интерфейса",
+                    "A connection component failed during startup." =>
+                        $"{name}, один из компонентов завершился во время подключения",
                     _ => name
                 },
                 _ => name
             });
         }
         return string.Join(" -> ", types);
+    }
+
+    private static IEnumerable<Exception> ExceptionChain(Exception error)
+    {
+        var pending = new Stack<Exception>();
+        pending.Push(error);
+        for (var count = 0; pending.Count != 0 && count < 8; count++)
+        {
+            var current = pending.Pop();
+            yield return current;
+            if (current is AggregateException aggregate)
+            {
+                for (var index = aggregate.InnerExceptions.Count - 1; index >= 0; index--)
+                    pending.Push(aggregate.InnerExceptions[index]);
+            }
+            else if (current.InnerException is { } inner)
+                pending.Push(inner);
+        }
     }
 
     private static string RedactCredentials(string text, ConnectRequest request)
@@ -186,6 +243,7 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
             _throughput = null;
             PublishStatus();
             AppendLog("Отключение начато.");
+            var started = Stopwatch.GetTimestamp();
             _monitorCancellation?.Cancel();
             await StopComponentsAsync().ConfigureAwait(false);
             if (_cleanupError is not null)
@@ -198,6 +256,7 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
             }
             try
             {
+                AppendLog("Отключение защиты после остановки маршрутизации и SSH.");
                 _filter?.Dispose();
                 _filter = null;
                 _monitorCancellation?.Dispose();
@@ -207,13 +266,15 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                 _error = null;
                 PublishStatus();
                 AppendLog("Disconnected.");
+                AppendLog($"Отключение завершено за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс; защита выключена, SSH и маршрутизация Proxy отключены.");
             }
             catch (Exception error)
             {
                 _state = ConnectionState.Blocked;
-                _error = $"Could not disarm the kill switch ({error.GetType().Name}).";
+                _error = $"Could not disarm the kill switch ({DescribeException(error)}).";
                 PublishStatus();
                 AppendLog(_error);
+                AppendLog("Отключение защиты не подтверждено; состояние службы: Blocked.");
             }
             return CurrentStatus();
         }
@@ -303,6 +364,16 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
                         completed == routing.Completion ? "The routing process stopped unexpectedly." : "The SSH connection was lost.";
                     PublishStatus();
                     AppendLog(_error);
+                    if (completed == routing.Completion)
+                    {
+                        if (routing.Completion.IsCompletedSuccessfully)
+                            AppendLog($"Код завершения sing-box: {routing.Completion.Result}.");
+                        else if (routing.Completion.Exception is { } routingError)
+                            AppendLog($"Ошибка процесса маршрутизации: {DescribeException(routingError)}.");
+                    }
+                    if (completed == filter.Failure && filter.Failure.IsCompletedSuccessfully)
+                        AppendLog($"Причина ошибки защиты: {DescribeException(filter.Failure.Result)}.");
+                    AppendLog("Защита остаётся включённой до явного отключения.");
                     await StopComponentsAsync().ConfigureAwait(false);
                     if (_cleanupError is not null)
                     {
@@ -358,12 +429,15 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
             }
             try
             {
+                var started = Stopwatch.GetTimestamp();
+                AppendLog("Остановка маршрутизации; ожидание завершения процесса sing-box, но не удаления сетевого интерфейса.");
                 await _routing.DisposeAsync().ConfigureAwait(false);
                 _routing = null;
+                AppendLog($"Маршрутизация остановлена за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс.");
             }
             catch (Exception error)
             {
-                _cleanupError = $"Routing cleanup failed ({error.GetType().Name}); the kill switch remains armed.";
+                _cleanupError = $"Routing cleanup failed ({DescribeException(error)}); the kill switch remains armed.";
                 AppendLog(_cleanupError);
             }
         }
@@ -371,12 +445,15 @@ internal sealed class ConnectionCoordinator(IConnectionOperations operations)
         {
             try
             {
+                var started = Stopwatch.GetTimestamp();
+                AppendLog("Закрытие SSH-подключения и локальной переадресации.");
                 _tunnel.Dispose();
                 _tunnel = null;
+                AppendLog($"SSH-подключение закрыто за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс.");
             }
             catch (Exception error)
             {
-                _cleanupError = $"SSH cleanup failed ({error.GetType().Name}); the kill switch remains armed.";
+                _cleanupError = $"SSH cleanup failed ({DescribeException(error)}); the kill switch remains armed.";
                 AppendLog(_cleanupError);
             }
         }

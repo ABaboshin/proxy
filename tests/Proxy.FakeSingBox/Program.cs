@@ -20,7 +20,7 @@ if (configuration == "fail")
     return 2;
 }
 
-if (configuration is "wait" or "shared")
+if (configuration is "wait" or "shared" or "not-ready")
 {
     var errorOutput = Console.Error;
     Native.FreeConsole();
@@ -58,7 +58,9 @@ if (configuration is "wait" or "shared")
             await Task.Delay(50);
         }
     }
-    await errorOutput.WriteLineAsync("INFO sing-box started (0.01s)");
+    await errorOutput.WriteLineAsync(configuration == "not-ready"
+        ? "fake waiting before readiness"
+        : "INFO sing-box started (0.01s)");
     await stopped.Task;
     GC.KeepAlive(handler);
     return 0;

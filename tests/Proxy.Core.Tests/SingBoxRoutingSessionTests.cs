@@ -24,6 +24,7 @@ public class SingBoxRoutingSessionTests
             SingBoxRoutingSession.StartProcessAsync(FakeExecutable, SignalHelper, "fail", CancellationToken.None));
 
         Assert.Contains("fake startup failure", exception.Log);
+        Assert.Equal(2, exception.ExitCode);
         Assert.DoesNotContain("fake startup failure", exception.Message);
     }
 
@@ -38,11 +39,45 @@ public class SingBoxRoutingSessionTests
     [Fact]
     public async Task StopsTheIsolatedRoutingProcessGracefully()
     {
+        var diagnostics = new List<string>();
         var session = await SingBoxRoutingSession.StartProcessAsync(
-            FakeExecutable, SignalHelper, "wait", CancellationToken.None);
+            FakeExecutable, SignalHelper, "wait", CancellationToken.None, diagnostics.Add);
 
         await session.DisposeAsync();
         Assert.Equal(0, await session.Completion);
+        var log = string.Join("\n", diagnostics);
+        Assert.Matches(@"Процесс sing-box запущен; PID=\d+", log);
+        Assert.Contains("ожидание готовности", log);
+        Assert.Contains("сообщил о готовности", log);
+        Assert.Contains("Процесс sing-box завершён; код=0", log);
+        Assert.DoesNotContain("wait", log);
+    }
+
+    [Fact]
+    public async Task StartupTimeoutRetainsNativeLogsAndIsNotReportedAsUserCancellation()
+    {
+        var diagnostics = new List<string>();
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
+            SingBoxRoutingSession.StartProcessAsync(FakeExecutable, SignalHelper, "not-ready",
+                CancellationToken.None, diagnostics.Add, TimeSpan.FromSeconds(2)));
+        var startup = Assert.IsType<SingBoxStartupException>(error.InnerException);
+        Assert.Contains("fake waiting before readiness", startup.Log);
+        var log = string.Join("\n", diagnostics);
+        Assert.Contains("Истекло время ожидания готовности sing-box", log);
+        Assert.DoesNotContain("отменён вызывающей стороной", log);
+    }
+
+    [Fact]
+    public async Task CallerCancellationIsNotConvertedToReadinessTimeout()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var diagnostics = new List<string>();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            SingBoxRoutingSession.StartProcessAsync(FakeExecutable, SignalHelper, "not-ready",
+                cancellation.Token, diagnostics.Add));
+        var log = string.Join("\n", diagnostics);
+        Assert.Contains("отменён вызывающей стороной", log);
+        Assert.DoesNotContain("Истекло время ожидания", log);
     }
 
     [Fact]

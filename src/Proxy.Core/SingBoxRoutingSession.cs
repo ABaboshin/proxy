@@ -10,6 +10,7 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
     private readonly Process _process;
     private readonly WindowsProcessJob _job;
     private readonly string _signalHelperPath;
+    private readonly Action<string>? _diagnostic;
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Queue<string> _log = new();
     private readonly object _logLock = new();
@@ -24,11 +25,12 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
     private int _discardedLogLines;
     private bool _stopped;
 
-    private SingBoxRoutingSession(Process process, WindowsProcessJob job, string signalHelperPath)
+    private SingBoxRoutingSession(Process process, WindowsProcessJob job, string signalHelperPath, Action<string>? diagnostic)
     {
         _process = process;
         _job = job;
         _signalHelperPath = signalHelperPath;
+        _diagnostic = diagnostic;
         _stdout = ReadLogAsync(process.StandardOutput);
         _stderr = ReadLogAsync(process.StandardError);
         _processExit = WaitForExitAsync(process);
@@ -43,7 +45,8 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
         SshTunnel tunnel,
         SingBoxConfiguration configuration,
         WindowsKillSwitch killSwitch,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<string>? diagnostic = null)
     {
         ArgumentNullException.ThrowIfNull(tunnel);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -56,17 +59,21 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
             throw new InvalidOperationException("The routing configuration does not use this SSH forward.");
 
         var json = configuration.ToJson();
+        diagnostic?.Invoke("Регистрация маршрутизации в защите.");
         killSwitch.BeginRouting(tunnel.RemoteAddress, tunnel.RemotePort, configuration);
         SingBoxRoutingSession? session = null;
         try
         {
-            await WindowsNetworkSnapshot.WaitForTunnelNameAvailableAsync(configuration.InterfaceName, cancellationToken)
-                .ConfigureAwait(false);
-            session = await StartProcessAsync(singBoxPath, signalHelperPath, json, cancellationToken)
+            cancellationToken.ThrowIfCancellationRequested();
+            diagnostic?.Invoke($"Проверка свободного имени интерфейса «{configuration.InterfaceName}» без ожидания удаления старых интерфейсов.");
+            WindowsNetworkSnapshot.EnsureTunnelNameAvailable(configuration.InterfaceName, diagnostic);
+            session = await StartProcessAsync(singBoxPath, signalHelperPath, json, cancellationToken, diagnostic)
                 .ConfigureAwait(false);
             session._killSwitchCleanup = session.ReleaseKillSwitchOnExitAsync(killSwitch);
             cancellationToken.ThrowIfCancellationRequested();
+            diagnostic?.Invoke($"Проверка интерфейса «{configuration.InterfaceName}»: ожидаются активное состояние и адреса {configuration.Ipv4Address}, {configuration.Ipv6Address}.");
             session._interfaceLuid = killSwitch.AllowTunnel(configuration);
+            diagnostic?.Invoke($"Интерфейс проверен; LUID={session._interfaceLuid}; защита разрешила трафик через этот интерфейс.");
             session._configuration = configuration;
             if (session._process.HasExited)
                 throw new InvalidOperationException("The routing process exited during tunnel verification.");
@@ -89,15 +96,18 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
     }
 
     internal static async Task<SingBoxRoutingSession> StartProcessAsync(
-        string singBoxPath, string signalHelperPath, string configurationJson, CancellationToken cancellationToken)
+        string singBoxPath, string signalHelperPath, string configurationJson, CancellationToken cancellationToken,
+        Action<string>? diagnostic = null, TimeSpan? startupTimeout = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(singBoxPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(signalHelperPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(configurationJson);
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("System-wide routing is supported only on Windows.");
+        diagnostic?.Invoke("Проверка наличия исполняемого файла sing-box.");
         if (!Path.IsPathFullyQualified(singBoxPath) || !File.Exists(singBoxPath))
             throw new FileNotFoundException("The sing-box executable must exist at an absolute path.", singBoxPath);
+        diagnostic?.Invoke("Проверка наличия помощника остановки процесса.");
         if (!Path.IsPathFullyQualified(signalHelperPath) || !File.Exists(signalHelperPath))
             throw new FileNotFoundException("The console signalling helper must exist at an absolute path.", signalHelperPath);
         cancellationToken.ThrowIfCancellationRequested();
@@ -118,34 +128,46 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
         startInfo.ArgumentList.Add("--disable-color");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(StartupTimeout);
+        var readinessTimeout = startupTimeout ?? StartupTimeout;
+        timeout.CancelAfter(readinessTimeout);
         var job = new WindowsProcessJob();
         var process = new Process { StartInfo = startInfo };
         SingBoxRoutingSession? session = null;
         var started = false;
         try
         {
+            diagnostic?.Invoke("Запуск sing-box; конфигурация передаётся через stdin без записи на диск.");
             if (!process.Start())
                 throw new InvalidOperationException("Could not start sing-box.");
             started = true;
             job.Add(process);
-            session = new SingBoxRoutingSession(process, job, signalHelperPath);
+            session = new SingBoxRoutingSession(process, job, signalHelperPath, diagnostic);
+            diagnostic?.Invoke($"Процесс sing-box запущен; PID={process.Id}.");
             await process.StandardInput.WriteAsync(configurationJson.AsMemory(), timeout.Token).ConfigureAwait(false);
             process.StandardInput.Close();
+            diagnostic?.Invoke($"Конфигурация передана; ожидание готовности sing-box, тайм-аут запуска {readinessTimeout.TotalMilliseconds:F0} мс.");
             var first = await Task.WhenAny(session._ready.Task, session._completion)
                 .WaitAsync(timeout.Token).ConfigureAwait(false);
             if (first == session._completion || process.HasExited)
             {
                 await session._completion.ConfigureAwait(false);
                 await Task.WhenAll(session._stdout, session._stderr).ConfigureAwait(false);
-                throw new SingBoxStartupException(session.GetLog());
+                throw new SingBoxStartupException(session.GetLog(), process.ExitCode);
             }
 
             await session._ready.Task.ConfigureAwait(false);
+            diagnostic?.Invoke($"Процесс sing-box PID={process.Id} сообщил о готовности.");
             return session;
         }
         catch (Exception startupError)
         {
+            var timedOut = startupError is OperationCanceledException &&
+                timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
+            diagnostic?.Invoke(timedOut
+                ? $"Истекло время ожидания готовности sing-box ({readinessTimeout.TotalMilliseconds:F0} мс)."
+                : cancellationToken.IsCancellationRequested
+                    ? "Запуск sing-box отменён вызывающей стороной."
+                    : $"Запуск sing-box не завершён ({startupError.GetType().Name}); выполняется очистка запущенного процесса.");
             if (session is not null)
             {
                 try
@@ -177,6 +199,10 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
                     process.Dispose();
                 }
             }
+            if (timedOut)
+                throw new TimeoutException("Timed out waiting for sing-box readiness.",
+                    new SingBoxStartupException(session?.GetLog() ?? "",
+                        session?._processExit.IsCompletedSuccessfully == true ? session._processExit.Result : null));
             throw;
         }
     }
@@ -208,12 +234,14 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
             Exception? stopError = null;
             try
             {
+                _diagnostic?.Invoke($"Остановка sing-box PID={_process.Id}: отправка сигнала штатного завершения.");
                 if (!_process.HasExited)
                     await SignalStopAsync().ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception or TimeoutException)
             {
                 stopError = ex;
+                _diagnostic?.Invoke($"Штатная остановка sing-box не удалась ({stopError.GetType().Name}); закрытие задания принудительно завершит оставшийся процесс.");
             }
             finally
             {
@@ -223,6 +251,7 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
             try
             {
                 await _processExit.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                _diagnostic?.Invoke($"Процесс sing-box завершён; код={_processExit.Result}.");
                 if (_killSwitchCleanup is not null)
                     await _killSwitchCleanup.ConfigureAwait(false);
                 await _completion.ConfigureAwait(false);
@@ -331,8 +360,9 @@ public sealed class SingBoxRoutingSession : IAsyncDisposable
     }
 }
 
-public sealed class SingBoxStartupException(string log)
+public sealed class SingBoxStartupException(string log, int? exitCode = null)
     : InvalidOperationException("sing-box exited during startup.")
 {
     public string Log { get; } = log;
+    public int? ExitCode { get; } = exitCode;
 }

@@ -56,6 +56,31 @@ reported; Windows network cleanup may be required.
 starts disconnected and owns at most one connection. Its `ProxyServiceClient`
 API supports connect, disconnect, status, and bounded connection logs; the
 tray uses this API.
+
+Each connection reserves a fresh `Proxy Tunnel <unique ID>` interface name
+before arming the kill switch; the same name is used throughout routing and
+traffic monitoring. Reconnect does not wait for an old adapter's name to be
+released. Connect/disconnect also queue background cleanup of unused adapters,
+with ownership recorded under `HKLM\SOFTWARE\Proxy\TunnelInterfaces` across
+service restarts. Cleanup checks the Wintun hardware ID and sing-box's
+name-derived interface GUID, never removes the current reserved tunnel, and
+does not uninstall the shared Wintun driver. An inactive legacy `Proxy Tunnel`
+adapter with the matching identity is also eligible; an active legacy adapter
+is left alone because older versions did not record ownership. Pending
+removals and failures are retried on a later connect/disconnect, and failures
+appear in connection logs and the Windows event log. Old Proxy adapters are
+excluded from LAN bypass rules while removal is pending.
+
+Connection logs include the profile label, running service version/PID, selected SSH IP and
+authentication mode (not credentials), tunnel/DNS settings, elapsed stage times,
+sing-box PID/readiness/exit codes, interface verification, background cleanup
+decisions, and whether protection remains armed after a failure. Startup errors
+are recorded before cleanup begins; readiness timeouts are distinguished from
+caller cancellation, and nested/aggregate errors include safe system codes
+without arbitrary exception messages. Treat copied logs as private: they
+include server IPs and local network settings. Configuration JSON, relay UUIDs,
+passwords, passphrases, and private-key contents are not added to diagnostics.
+
 The connect request includes the SSH profile, relay UUID, TUN addresses, DNS
 address, and either a password or private-key bytes and optional passphrase.
 The client reads any key file itself; the privileged service does not accept a

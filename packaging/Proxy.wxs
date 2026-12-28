@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="Proxy" Manufacturer="Proxy" Version="1.0.12" UpgradeCode="2f32da3f-7519-4bb3-bc72-65da2c7210b6" Language="1049" Codepage="1251" Scope="perMachine">
+  <Package Name="Proxy" Manufacturer="Proxy" Version="1.0.14" UpgradeCode="2f32da3f-7519-4bb3-bc72-65da2c7210b6" Language="1049" Codepage="1251" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="Установлена более новая версия Proxy." />
     <Property Id="REINSTALLMODE" Value="amus" />
     <MediaTemplate EmbedCab="yes" />
