@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="Proxy" Manufacturer="Proxy" Version="1.0.14" UpgradeCode="2f32da3f-7519-4bb3-bc72-65da2c7210b6" Language="1049" Codepage="1251" Scope="perMachine">
+  <Package Name="Proxy" Manufacturer="Proxy" Version="1.0.16" UpgradeCode="2f32da3f-7519-4bb3-bc72-65da2c7210b6" Language="1049" Codepage="1251" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="Установлена более новая версия Proxy." />
     <Property Id="REINSTALLMODE" Value="amus" />
     <MediaTemplate EmbedCab="yes" />
@@ -27,6 +27,7 @@
     <Component Id="TrayExecutable" Directory="TRAYDIR" Bitness="always64">
       <File Id="TrayExe" Source="$(var.TrayDir)\Proxy.Tray.exe" KeyPath="yes">
         <Shortcut Id="TrayShortcut" Directory="ProgramMenuFolder" Name="Proxy" WorkingDirectory="TRAYDIR" />
+        <Shortcut Id="VncHelperShortcut" Directory="ProgramMenuFolder" Name="Proxy VNC" Arguments="--vnc-helper" WorkingDirectory="TRAYDIR" />
       </File>
       <RegistryValue Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Proxy.Tray" Type="string" Value="&quot;[TRAYDIR]Proxy.Tray.exe&quot;" />
     </Component>

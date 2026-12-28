@@ -15,11 +15,17 @@ internal static class NotificationPolicy
             switch (current.State)
             {
                 case ConnectionState.Connected:
-                    notifications.Add(new("Подключено", "SSH-соединение установлено.", ToolTipIcon.Info));
+                    notifications.Add(new(current.WithoutVpn ? "Подключено без VPN" : "Подключено",
+                        current.WithoutVpn ? "SSH установлен только для CMD/VNC. VPN Proxy не включён." : "SSH-соединение установлено.", ToolTipIcon.Info));
                     break;
                 case ConnectionState.Blocked:
                 case ConnectionState.Faulted:
-                    notifications.Add(new("Проблема соединения", "Соединение прервано или защита требует проверки. Откройте журнал.", ToolTipIcon.Warning));
+                    notifications.Add(new("Проблема соединения", current.WithoutVpn
+                        ? "Ошибка SSH без VPN. Проверьте службу и журнал; VPN не включался."
+                        : "Соединение прервано или защита требует проверки. Откройте журнал.", ToolTipIcon.Warning));
+                    break;
+                case ConnectionState.Disconnected when current.WithoutVpn && current.Error is not null:
+                    notifications.Add(new("Удалённый доступ прерван", "SSH без VPN завершился с ошибкой. Откройте журнал.", ToolTipIcon.Warning));
                     break;
                 case ConnectionState.Disconnected when previous is not null:
                     notifications.Add(new("Отключено", "Соединение закрыто.", ToolTipIcon.Info));

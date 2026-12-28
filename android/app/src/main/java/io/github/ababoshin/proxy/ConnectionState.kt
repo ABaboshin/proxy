@@ -22,6 +22,12 @@ internal object ConnectionLog {
     }
 
     @Synchronized
+    fun addSecrets(profile: ConnectionProfile) {
+        secrets = (secrets + listOfNotNull(profile.password, profile.privateKey, profile.passphrase,
+            profile.relayUserId.toString()).filter { it.isNotEmpty() }).distinct()
+    }
+
+    @Synchronized
     fun append(message: String) {
         var safe = message
         secrets.forEach { safe = safe.replace(it, "[скрыто]", ignoreCase = true) }

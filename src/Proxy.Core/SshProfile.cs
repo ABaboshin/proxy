@@ -8,7 +8,7 @@ public sealed record SshProfile(
     string HostKeyFingerprint,
     int RelayPort = 18080)
 {
-    public void Validate()
+    public void Validate(bool requireRelay = true)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(Name);
         ArgumentException.ThrowIfNullOrWhiteSpace(Host);
@@ -16,7 +16,7 @@ public sealed record SshProfile(
 
         if (Port is < 1 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(Port));
-        if (RelayPort is < 1 or > 65535)
+        if (requireRelay && (RelayPort is < 1 or > 65535))
             throw new ArgumentOutOfRangeException(nameof(RelayPort));
 
         _ = HostKey.Parse(HostKeyFingerprint);

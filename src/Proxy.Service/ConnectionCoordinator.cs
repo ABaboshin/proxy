@@ -17,7 +17,10 @@ internal sealed class ConnectionCoordinator
     private readonly object _connectionLock = new();
     private string? _previousRoutingLog;
     private CancellationTokenSource? _pendingConnect;
-    private ServiceStatus _statusSnapshot = new(ConnectionState.Disconnected, null, false, null);
+    private ServiceStatus _statusSnapshot = new(ConnectionState.Disconnected, null, false, null)
+    { ServiceProcessId = Environment.ProcessId, SupportsWithoutVpn = true };
+    private int _remoteAccessOwnerProcessId;
+    private ReverseAccessRequest? _remoteAccessRequest;
     private IProtectedFilter? _filter;
     private IProtectedTunnel? _tunnel;
     private IProtectedRouting? _routing;
@@ -29,6 +32,7 @@ internal sealed class ConnectionCoordinator
     private string? _cleanupError;
     private bool _filterStateUnknown;
     private ThroughputState? _throughput;
+    private bool _withoutVpn;
 
     public ConnectionCoordinator(IConnectionOperations operations)
     {
@@ -36,7 +40,7 @@ internal sealed class ConnectionCoordinator
         operations.LogMessage += AppendLog;
     }
 
-    public async Task<ServiceStatus> ConnectAsync(ConnectRequest request, CancellationToken cancellationToken)
+    public async Task<ServiceStatus> ConnectAsync(ConnectRequest request, CancellationToken cancellationToken, int callerProcessId = 0)
     {
         ArgumentNullException.ThrowIfNull(request);
         using var connectCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -54,6 +58,7 @@ internal sealed class ConnectionCoordinator
                 if (_state != ConnectionState.Disconnected)
                     throw new InvalidOperationException("Disconnect the existing session first.");
                 _state = ConnectionState.Connecting;
+                _withoutVpn = request.WithoutVpn;
                 _error = null;
                 PublishStatus();
                 AppendLog("Подключение начато.");
@@ -71,53 +76,89 @@ internal sealed class ConnectionCoordinator
                 try
                 {
                     Validate(request, out var dns);
+                    if (request.RemoteAccess is { } remote)
+                    {
+                        if (callerProcessId <= 0)
+                            throw new UnauthorizedAccessException("The initiating tray process could not be identified.");
+                        WindowsTcpOwnership.RequireListener(remote.CommandPort, callerProcessId);
+                        WindowsTcpOwnership.RequireListener(remote.VncPort, callerProcessId);
+                        _remoteAccessOwnerProcessId = callerProcessId;
+                        _remoteAccessRequest = remote;
+                    }
                     ArgumentNullException.ThrowIfNull(request.Profile);
                     _profile = request.Profile.Name;
                     PublishStatus();
                     AppendLog(RedactCredentials($"Профиль: «{request.Profile.Name.ReplaceLineEndings(" ")}».", request));
                     AppendLog($"Параметры: аутентификация — {(request.Credentials.Kind == AuthenticationKind.Password ? "пароль" : "закрытый ключ")}; " +
-                        $"TUN IPv4={request.Ipv4Address}, IPv6={request.Ipv6Address}; сайты — {(request.Ipv4Only ? "только IPv4" : "IPv4 и IPv6")}; DNS={dns} напрямую через UDP/53.");
+                        (request.WithoutVpn ? "без VPN — только SSH, CMD и VNC; маршруты, настройки DNS, сетевые интерфейсы и брандмауэр не изменяются." :
+                        $"TUN IPv4={request.Ipv4Address}, IPv6={request.Ipv6Address}; сайты — {(request.Ipv4Only ? "только IPv4" : "IPv4 и IPv6")}; DNS={dns} напрямую через UDP/53."));
+                    if (request.WithoutVpn)
+                    {
+                        lock (_logLock) _previousRoutingLog = null;
+                    }
                     NextStage("определение адреса SSH-сервера", "Определение адреса SSH-сервера.");
                     var address = await operations.ResolveAsync(request.Profile.Host, connectCancellation.Token).ConfigureAwait(false);
                     AppendLog($"Выбран адрес SSH-сервера: {new IPEndPoint(address, request.Profile.Port)}.");
                     connectCancellation.Token.ThrowIfCancellationRequested();
-                    NextStage("настройка защиты", "Настройка защиты.");
-                    try { _filter = operations.Arm(address, request.Profile.Port); }
-                    catch (AggregateException)
+                    if (!request.WithoutVpn)
                     {
-                        _filterStateUnknown = true;
-                        _cleanupError = "Kill-switch setup cleanup failed; its state is unknown.";
-                        throw;
+                        NextStage("настройка защиты", "Настройка защиты.");
+                        try { _filter = operations.Arm(address, request.Profile.Port); }
+                        catch (AggregateException)
+                        {
+                            _filterStateUnknown = true;
+                            _cleanupError = "Kill-switch setup cleanup failed; its state is unknown.";
+                            throw;
+                        }
+                        AppendLog($"Защита включена; локальных подсетей в обход туннеля: {_filter.LocalNetworks.Count}.");
+                        PublishStatus();
                     }
-                    AppendLog($"Защита включена; локальных подсетей в обход туннеля: {_filter.LocalNetworks.Count}.");
-                    PublishStatus();
                     connectCancellation.Token.ThrowIfCancellationRequested();
                     NextStage("подключение SSH", "Подключение SSH.");
                     using var key = request.Credentials.Kind == AuthenticationKind.PrivateKey
                         ? new PrivateKeyDataCredentials(request.Credentials.PrivateKey!, request.Credentials.Passphrase)
                         : null;
                     SshCredentials credentials = key is not null ? key : new PasswordCredentials(request.Credentials.Password!);
-                    _tunnel = await operations.ConnectAsync(request.Profile, credentials, address, connectCancellation.Token).ConfigureAwait(false);
-                    AppendLog($"Локальный порт SSH-переадресации: {_tunnel.LocalPort}.");
-                    AppendLog($"SSH подключён; переадресация 127.0.0.1:{_tunnel.LocalPort} → 127.0.0.1:{request.Profile.RelayPort} на сервере.");
-                    NextStage("запуск маршрутизации", "Запуск маршрутизации.");
-                    try
+                    _tunnel = await operations.ConnectAsync(request.Profile, credentials, address, connectCancellation.Token,
+                        forwardRelay: !request.WithoutVpn).ConfigureAwait(false);
+                    if (!request.WithoutVpn)
                     {
-                        _routing = await operations.StartRoutingAsync(_tunnel, _filter, request, address, dns, connectCancellation.Token).ConfigureAwait(false);
+                        AppendLog($"Локальный порт SSH-переадресации: {_tunnel.LocalPort}.");
+                        AppendLog($"SSH подключён; переадресация 127.0.0.1:{_tunnel.LocalPort} → 127.0.0.1:{request.Profile.RelayPort} на сервере.");
                     }
-                    catch (AggregateException)
+                    else
+                        AppendLog("SSH подключён без локальной переадресации ретранслятора VPN.");
+                    if (request.RemoteAccess is { } endpoints)
                     {
-                        _cleanupError = "Routing startup cleanup failed; the kill switch remains armed.";
-                        throw;
+                        NextStage("открытие обратных портов", "Открытие обратных портов CMD и VNC.");
+                        await operations.StartReverseAccessAsync(_tunnel, endpoints, connectCancellation.Token).ConfigureAwait(false);
                     }
-                    NextStage("проверка компонентов", "Проверка состояния SSH, маршрутизации и защиты.");
+                    if (!request.WithoutVpn)
+                    {
+                        NextStage("запуск маршрутизации", "Запуск маршрутизации.");
+                        try
+                        {
+                            if (_filter is null || dns is null)
+                                throw new InvalidOperationException("VPN startup requires the kill switch and DNS configuration.");
+                            _routing = await operations.StartRoutingAsync(_tunnel, _filter, request, address, dns, connectCancellation.Token).ConfigureAwait(false);
+                        }
+                        catch (AggregateException)
+                        {
+                            _cleanupError = "Routing startup cleanup failed; the kill switch remains armed.";
+                            throw;
+                        }
+                    }
+                    NextStage("проверка компонентов", request.WithoutVpn ? "Проверка SSH и обратных портов; VPN не включён." :
+                        "Проверка состояния SSH, маршрутизации и защиты.");
                     AppendLog($"Компоненты: SSH={(_tunnel.IsConnected ? "подключён" : "отключён")}; " +
-                        $"маршрутизация={_routing.Completion.Status}; монитор защиты={_filter.Failure.Status}.");
-                    if (!_tunnel.IsConnected || _routing.Completion.IsCompleted || _filter.Failure.IsCompleted)
+                        $"маршрутизация={(_routing is null ? "не используется" : _routing.Completion.Status.ToString())}; " +
+                        $"монитор защиты={(_filter is null ? "не используется" : _filter.Failure.Status.ToString())}.");
+                    if (!_tunnel.IsConnected || _routing?.Completion.IsCompleted == true || _filter?.Failure.IsCompleted == true ||
+                        (request.RemoteAccess is not null && _tunnel.ReversePorts is null))
                         throw new InvalidOperationException("A connection component failed during startup.");
                     connectCancellation.Token.ThrowIfCancellationRequested();
                     _state = ConnectionState.Connected;
-                    _throughput = ThroughputState.Learning;
+                    _throughput = request.WithoutVpn ? null : ThroughputState.Learning;
                     PublishStatus();
                     AppendLog("Connection established.");
                     AppendLog($"Проверка компонентов завершена; подключение установлено за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс.");
@@ -131,10 +172,12 @@ internal sealed class ConnectionCoordinator
                     AppendLog($"Этап «{stage}» прерван через {Stopwatch.GetElapsedTime(stageStarted).TotalMilliseconds:F0} мс; " +
                         $"с начала подключения: {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс; отмена запрошена: {(connectCancellation.IsCancellationRequested ? "да" : "нет")}.");
                     await StopComponentsAsync().ConfigureAwait(false);
-                    _state = _filterStateUnknown ? ConnectionState.Faulted :
+                    _state = _filterStateUnknown || (_withoutVpn && _cleanupError is not null) ? ConnectionState.Faulted :
                         _filter is null ? ConnectionState.Disconnected : ConnectionState.Blocked;
                     if (_filter is null && !_filterStateUnknown)
                         _profile = null;
+                    _remoteAccessOwnerProcessId = 0;
+                    _remoteAccessRequest = null;
                     _error = _cleanupError ?? failure;
                     PublishStatus();
                     AppendLog($"Состояние после ошибки: {_state}; защита: {(_filterStateUnknown ? "неизвестно" : _filter is not null ? "остаётся включённой до явного отключения" : "выключена")}.");
@@ -248,7 +291,7 @@ internal sealed class ConnectionCoordinator
             await StopComponentsAsync().ConfigureAwait(false);
             if (_cleanupError is not null)
             {
-                _state = _filterStateUnknown ? ConnectionState.Faulted : ConnectionState.Blocked;
+                _state = _filterStateUnknown || _withoutVpn ? ConnectionState.Faulted : ConnectionState.Blocked;
                 _error = _cleanupError;
                 PublishStatus();
                 AppendLog(_error);
@@ -256,13 +299,16 @@ internal sealed class ConnectionCoordinator
             }
             try
             {
-                AppendLog("Отключение защиты после остановки маршрутизации и SSH.");
+                AppendLog(_withoutVpn ? "Завершение подключения без VPN; сетевые настройки не изменялись." :
+                    "Отключение защиты после остановки маршрутизации и SSH.");
                 _filter?.Dispose();
                 _filter = null;
                 _monitorCancellation?.Dispose();
                 _monitorCancellation = null;
                 _state = ConnectionState.Disconnected;
                 _profile = null;
+                _remoteAccessOwnerProcessId = 0;
+                _remoteAccessRequest = null;
                 _error = null;
                 PublishStatus();
                 AppendLog("Disconnected.");
@@ -298,7 +344,7 @@ internal sealed class ConnectionCoordinator
         }
     }
 
-    private async Task MonitorAsync(IProtectedTunnel tunnel, IProtectedRouting routing, IProtectedFilter filter, CancellationToken token)
+    private async Task MonitorAsync(IProtectedTunnel tunnel, IProtectedRouting? routing, IProtectedFilter? filter, CancellationToken token)
     {
         var sampler = new TrafficSampler();
         var lastSample = Stopwatch.GetTimestamp();
@@ -308,8 +354,40 @@ internal sealed class ConnectionCoordinator
             while (true)
             {
                 var delay = Task.Delay(TimeSpan.FromSeconds(1), token);
-                var completed = await Task.WhenAny(delay, routing.Completion, filter.Failure).ConfigureAwait(false);
+                var watched = new List<Task> { delay };
+                if (routing is not null) watched.Add(routing.Completion);
+                if (filter is not null) watched.Add(filter.Failure);
+                var completed = await Task.WhenAny(watched).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
+                if (_remoteAccessRequest is { } remote)
+                {
+                    try
+                    {
+                        WindowsTcpOwnership.RequireListener(remote.CommandPort, _remoteAccessOwnerProcessId);
+                        WindowsTcpOwnership.RequireListener(remote.VncPort, _remoteAccessOwnerProcessId);
+                    }
+                    catch (Exception error) when (error is UnauthorizedAccessException or Win32Exception or IOException)
+                    {
+                        await _gate.WaitAsync(token).ConfigureAwait(false);
+                        try
+                        {
+                            if (!ReferenceEquals(_tunnel, tunnel) || _state != ConnectionState.Connected)
+                                return;
+                            if (_withoutVpn)
+                            {
+                                AppendLog($"Локальные приёмники удалённого доступа больше не подтверждены ({DescribeException(error)}); подключение без VPN закрывается.");
+                                await StopWithoutVpnAsync(null).ConfigureAwait(false);
+                                return;
+                            }
+                            AppendLog($"Локальные приёмники удалённого доступа больше не подтверждены ({DescribeException(error)}); обратные порты закрываются, прокси продолжает работать.");
+                            tunnel.StopReverseAccess();
+                            _remoteAccessRequest = null;
+                            _remoteAccessOwnerProcessId = 0;
+                            PublishStatus();
+                        }
+                        finally { _gate.Release(); }
+                    }
+                }
                 var tunnelError = tunnel.LastError;
                 if (tunnelError is not null)
                 {
@@ -322,7 +400,7 @@ internal sealed class ConnectionCoordinator
                 }
                 if (completed == delay && tunnel.IsConnected)
                 {
-                    if (Stopwatch.GetElapsedTime(lastSample) >= TimeSpan.FromSeconds(5))
+                    if (routing is not null && Stopwatch.GetElapsedTime(lastSample) >= TimeSpan.FromSeconds(5))
                     {
                         (long Received, long Sent) traffic = default;
                         Exception? samplingError = null;
@@ -331,7 +409,7 @@ internal sealed class ConnectionCoordinator
                         await _gate.WaitAsync(token).ConfigureAwait(false);
                         try
                         {
-                            if (!ReferenceEquals(_routing, routing) || _state != ConnectionState.Connected)
+                            if (!ReferenceEquals(_tunnel, tunnel) || _state != ConnectionState.Connected)
                                 return;
                             var now = Stopwatch.GetTimestamp();
                             if (samplingError is null)
@@ -356,22 +434,28 @@ internal sealed class ConnectionCoordinator
                 await _gate.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    if (!ReferenceEquals(_routing, routing) || _state != ConnectionState.Connected)
+                    if (!ReferenceEquals(_tunnel, tunnel) || _state != ConnectionState.Connected)
                         return;
+                    if (_withoutVpn)
+                    {
+                        AppendLog("SSH-соединение без VPN потеряно; удалённый доступ останавливается. Обычное подключение к интернету не изменялось.");
+                        await StopWithoutVpnAsync("SSH-соединение потеряно. Подключитесь повторно для CMD/VNC.").ConfigureAwait(false);
+                        return;
+                    }
                     _state = ConnectionState.Blocked;
                     _throughput = null;
-                    _error = completed == filter.Failure ? "The kill switch reported a failure." :
-                        completed == routing.Completion ? "The routing process stopped unexpectedly." : "The SSH connection was lost.";
+                    _error = filter is not null && completed == filter.Failure ? "The kill switch reported a failure." :
+                        routing is not null && completed == routing.Completion ? "The routing process stopped unexpectedly." : "The SSH connection was lost.";
                     PublishStatus();
                     AppendLog(_error);
-                    if (completed == routing.Completion)
+                    if (routing is not null && completed == routing.Completion)
                     {
                         if (routing.Completion.IsCompletedSuccessfully)
                             AppendLog($"Код завершения sing-box: {routing.Completion.Result}.");
                         else if (routing.Completion.Exception is { } routingError)
                             AppendLog($"Ошибка процесса маршрутизации: {DescribeException(routingError)}.");
                     }
-                    if (completed == filter.Failure && filter.Failure.IsCompletedSuccessfully)
+                    if (filter is not null && completed == filter.Failure && filter.Failure.IsCompletedSuccessfully)
                         AppendLog($"Причина ошибки защиты: {DescribeException(filter.Failure.Result)}.");
                     AppendLog("Защита остаётся включённой до явного отключения.");
                     await StopComponentsAsync().ConfigureAwait(false);
@@ -391,8 +475,15 @@ internal sealed class ConnectionCoordinator
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (ReferenceEquals(_routing, routing) && _state == ConnectionState.Connected)
+                if (ReferenceEquals(_tunnel, tunnel) && _state == ConnectionState.Connected)
                 {
+                    if (_withoutVpn)
+                    {
+                        var failure = $"Ошибка мониторинга SSH без VPN ({DescribeException(error)}).";
+                        AppendLog(failure);
+                        await StopWithoutVpnAsync(failure).ConfigureAwait(false);
+                        return;
+                    }
                     _state = ConnectionState.Blocked;
                     _throughput = null;
                     _error = $"Connection monitoring failed ({error.GetType().Name}).";
@@ -408,6 +499,23 @@ internal sealed class ConnectionCoordinator
             }
             finally { _gate.Release(); }
         }
+    }
+
+    private async Task StopWithoutVpnAsync(string? error)
+    {
+        _state = ConnectionState.Disconnecting;
+        _error = error;
+        PublishStatus();
+        await StopComponentsAsync().ConfigureAwait(false);
+        _state = _cleanupError is null ? ConnectionState.Disconnected : ConnectionState.Faulted;
+        if (_cleanupError is null) _profile = null;
+        _error = _cleanupError ?? error;
+        _monitorCancellation?.Dispose();
+        _monitorCancellation = null;
+        PublishStatus();
+        AppendLog(_cleanupError is null
+            ? "Подключение без VPN завершено; маршруты, настройки DNS и брандмауэр не изменялись."
+            : "Завершение SSH без VPN не подтверждено; проверьте службу и журнал. VPN не включался.");
     }
 
     private async Task StopComponentsAsync()
@@ -449,24 +557,37 @@ internal sealed class ConnectionCoordinator
                 AppendLog("Закрытие SSH-подключения и локальной переадресации.");
                 _tunnel.Dispose();
                 _tunnel = null;
+                _remoteAccessOwnerProcessId = 0;
+                _remoteAccessRequest = null;
+                PublishStatus();
                 AppendLog($"SSH-подключение закрыто за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс.");
             }
             catch (Exception error)
             {
-                _cleanupError = $"SSH cleanup failed ({DescribeException(error)}); the kill switch remains armed.";
+                _cleanupError = _withoutVpn ? $"Ошибка закрытия SSH без VPN ({DescribeException(error)}); проверьте службу и журнал." :
+                    $"SSH cleanup failed ({DescribeException(error)}); the kill switch remains armed.";
                 AppendLog(_cleanupError);
             }
         }
     }
 
-    private static void Validate(ConnectRequest request, out IPAddress dns)
+    private static void Validate(ConnectRequest request, out IPAddress? dns)
     {
         ArgumentNullException.ThrowIfNull(request.Profile);
         ArgumentNullException.ThrowIfNull(request.Credentials);
-        request.Profile.Validate();
-        dns = IPAddress.Parse(request.DnsServer);
-        _ = new SingBoxConfiguration(ConnectionOperations.TunnelName, request.Ipv4Address, request.Ipv6Address,
-            IPAddress.Parse("192.0.2.1"), [], 1, request.RelayUserId, dns, request.Ipv4Only).ToJson();
+        if (request.RemoteAccess is { } remote &&
+            (remote.CommandPort is < 1 or > 65535 || remote.VncPort is < 1 or > 65535 || remote.CommandPort == remote.VncPort))
+            throw new ArgumentException("Distinct local command and VNC ports are required.");
+        if (request.WithoutVpn && request.RemoteAccess is null)
+            throw new ArgumentException("Reverse command and VNC endpoints are required without VPN.");
+        request.Profile.Validate(requireRelay: !request.WithoutVpn);
+        dns = null;
+        if (!request.WithoutVpn)
+        {
+            dns = IPAddress.Parse(request.DnsServer);
+            _ = new SingBoxConfiguration(ConnectionOperations.TunnelName, request.Ipv4Address, request.Ipv6Address,
+                IPAddress.Parse("192.0.2.1"), [], 1, request.RelayUserId, dns, request.Ipv4Only).ToJson();
+        }
         switch (request.Credentials.Kind)
         {
             case AuthenticationKind.Password when !string.IsNullOrEmpty(request.Credentials.Password) &&
@@ -479,7 +600,14 @@ internal sealed class ConnectionCoordinator
         }
     }
 
-    private ServiceStatus CurrentStatus() => new(_state, _profile, _filterStateUnknown ? null : _filter is not null, _error, _throughput);
+    private ServiceStatus CurrentStatus() => new(_state, _profile, _filterStateUnknown ? null : _filter is not null, _error, _throughput)
+    {
+        ServiceProcessId = Environment.ProcessId,
+        RemoteAccessOwnerProcessId = _remoteAccessOwnerProcessId,
+        ReversePorts = _tunnel?.ReversePorts,
+        WithoutVpn = _withoutVpn,
+        SupportsWithoutVpn = true
+    };
 
     private void PublishStatus() => Volatile.Write(ref _statusSnapshot, CurrentStatus());
 

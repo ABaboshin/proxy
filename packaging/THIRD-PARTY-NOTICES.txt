@@ -10,6 +10,16 @@ An upstream link alone may not satisfy those requirements.
 This installation also includes Wintun 0.14.1, the .NET runtime, SSH.NET,
 and Bouncy Castle. Their license notices are included in this directory.
 
+UltraVNC 1.8.3.2 server/viewer and capture DLLs are bundled unmodified as
+separate programs, without installing its service or display driver.
+UltraVNC is GPL-3.0-or-later software:
+https://github.com/ultravnc/UltraVNC
+Matching source commit: c757708e83b6c8249a1cdc9b9c0427c4e72f1c21
+UltraVNC-LICENSE.txt and UltraVNC-1.8.3.2-source.zip are included here.
+Distributors must preserve these materials and satisfy the GPL requirements
+for corresponding source, including applicable dependencies/build scripts.
+The Proxy application communicates with UltraVNC through the RFB protocol.
+
 The MSI includes the WiX Toolset Util custom action, licensed under the
 Microsoft Reciprocal License. WiX-LICENSE.txt and the corresponding upstream
 WiX 5.0.2 source archive are included in this directory.

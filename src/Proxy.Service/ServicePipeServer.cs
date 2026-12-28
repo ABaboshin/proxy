@@ -2,6 +2,9 @@ using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Runtime.InteropServices;
+using System.ComponentModel;
+using Microsoft.Win32.SafeHandles;
 using Microsoft.Extensions.Logging;
 
 namespace Proxy.Service;
@@ -63,7 +66,14 @@ internal sealed class ServicePipeServer(ConnectionCoordinator coordinator, ILogg
                     using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                     readTimeout.CancelAfter(TimeSpan.FromSeconds(10));
                     var request = await PipeProtocol.ReadAsync<ServiceRequest>(pipe, readTimeout.Token).ConfigureAwait(false);
-                    var response = await HandleAsync(request, stoppingToken).ConfigureAwait(false);
+                    var callerProcessId = 0;
+                    if (request.Connection?.RemoteAccess is not null)
+                    {
+                        if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var processId))
+                            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not identify the initiating client.");
+                        callerProcessId = checked((int)processId);
+                    }
+                    var response = await HandleAsync(request, stoppingToken, callerProcessId).ConfigureAwait(false);
                     using var writeTimeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                     writeTimeout.CancelAfter(TimeSpan.FromSeconds(10));
                     await PipeProtocol.WriteAsync(pipe, response, writeTimeout.Token).ConfigureAwait(false);
@@ -78,14 +88,14 @@ internal sealed class ServicePipeServer(ConnectionCoordinator coordinator, ILogg
         finally { slots.Release(); }
     }
 
-    private async Task<ServiceResponse> HandleAsync(ServiceRequest request, CancellationToken token)
+    private async Task<ServiceResponse> HandleAsync(ServiceRequest request, CancellationToken token, int callerProcessId)
     {
         try
         {
             return request.Operation switch
             {
                 "connect" when request.Connection is not null =>
-                    new(true, Status: await coordinator.ConnectAsync(request.Connection, token).ConfigureAwait(false)),
+                    new(true, Status: await coordinator.ConnectAsync(request.Connection, token, callerProcessId).ConfigureAwait(false)),
                 "disconnect" when request.Connection is null =>
                     new(true, Status: await coordinator.DisconnectAsync(token).ConfigureAwait(false)),
                 "status" when request.Connection is null =>
@@ -110,6 +120,10 @@ internal sealed class ServicePipeServer(ConnectionCoordinator coordinator, ILogg
                 CryptographicOperations.ZeroMemory(data);
         }
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out uint processId);
 
     private static NamedPipeServerStream CreatePipe(bool first)
     {

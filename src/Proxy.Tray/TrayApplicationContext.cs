@@ -20,6 +20,10 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private string? _lastLog;
     private DateTimeOffset _lastLogTime;
     private bool _logCacheUnavailable;
+    private RemoteDesktopSession? _remoteAccess;
+    private CancellationTokenSource? _connectCancellation;
+    private readonly Queue<string> _remoteLog = new();
+    private readonly object _remoteLogLock = new();
 
     internal TrayApplicationContext()
     {
@@ -30,6 +34,11 @@ internal sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add("Профили и подключение...", null, (_, _) => ShowWindow());
         menu.Items.Add("Отключить", null, async (_, _) => await DisconnectAsync());
         menu.Items.Add("Скопировать журнал", null, async (_, _) => await _form.CopyLogAsync());
+        menu.Items.Add("Порты удалённого доступа...", null, (_, _) =>
+            MessageBox.Show(_status?.ReversePorts is { } ports
+                ? $"На SSH-сервере:\r\nCMD: 127.0.0.1:{ports.Command}\r\nVNC: 127.0.0.1:{ports.Vnc}\r\n\r\nДоступ без дополнительного пароля. Все пользователи SSH-сервера должны быть доверенными."
+                : "Обратные порты не открыты.", "Proxy", MessageBoxButtons.OK, MessageBoxIcon.Information));
+        menu.Items.Add("Подключиться к удалённому VNC...", null, (_, _) => new VncViewerForm().Show());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => Exit());
         _icon = new NotifyIcon
@@ -85,6 +94,26 @@ internal sealed class TrayApplicationContext : ApplicationContext
             {
                 _serviceUnavailable = false;
                 ApplyStatus(status);
+                if (!_connecting && _remoteAccess is { } remote)
+                {
+                    if (!remote.IsRunning)
+                    {
+                        AppendRemoteLog("UltraVNC неожиданно остановлен; удалённый доступ отключается.");
+                        Notify("Удалённый доступ остановлен", status.WithoutVpn
+                            ? "UltraVNC завершился. CMD, VNC и SSH без VPN отключаются."
+                            : "UltraVNC завершился. CMD и VNC отключаются; прокси продолжает работать.", ToolTipIcon.Warning);
+                    }
+                    if (!remote.IsRunning || status.State != ConnectionState.Connected ||
+                        status.RemoteAccessOwnerProcessId != Environment.ProcessId)
+                    {
+                        try { await StopRemoteAccessAsync(); }
+                        catch (Exception error)
+                        {
+                            AppendRemoteLog($"Ошибка очистки локального удалённого доступа ({error.GetType().Name}).");
+                            Notify("Ошибка очистки удалённого доступа", "Не удалось полностью очистить локальные сеансы. Подробности — в журнале.", ToolTipIcon.Warning);
+                        }
+                    }
+                }
             }
             if (status.State is ConnectionState.Connecting or ConnectionState.Connected or ConnectionState.Blocked or ConnectionState.Faulted &&
                 DateTimeOffset.UtcNow - _lastLogTime >= TimeSpan.FromSeconds(15))
@@ -126,9 +155,21 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _connecting = true;
         var version = ++_operationVersion;
         UpdateDisplay();
+        using var cancellation = new CancellationTokenSource();
+        _connectCancellation = cancellation;
+        var connected = false;
         try
         {
-            var status = await _client.ConnectAsync(request);
+            var initial = await _client.GetStatusAsync(cancellation.Token);
+            if (initial.State != ConnectionState.Disconnected)
+                throw new InvalidOperationException("Сначала отключите текущее соединение.");
+            if (request.WithoutVpn && !initial.SupportsWithoutVpn)
+                throw new InvalidOperationException("Обновите службу Proxy для подключения без VPN.");
+            await StopRemoteAccessAsync();
+            _remoteAccess = await RemoteDesktopSession.StartAsync(initial.ServiceProcessId, AppendRemoteLog, cancellation.Token);
+            if (version != _operationVersion)
+                return;
+            var status = await _client.ConnectAsync(request with { RemoteAccess = _remoteAccess.Endpoints }, cancellation.Token);
             if (version != _operationVersion)
                 return;
             ++_operationVersion;
@@ -138,8 +179,36 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 throw new InvalidOperationException(string.IsNullOrWhiteSpace(status.Error)
                     ? "Соединение не установлено. Проверьте параметры и журнал."
                     : $"Соединение не установлено. Причина: {status.Error}");
+            connected = status.RemoteAccessOwnerProcessId == Environment.ProcessId && status.ReversePorts is not null;
+            if (!connected)
+                throw new InvalidOperationException("Служба не подтвердила обратные порты. Обновите Proxy.");
+            if (status.WithoutVpn != request.WithoutVpn)
+            {
+                connected = false;
+                await _client.DisconnectAsync(cancellation.Token);
+                throw new InvalidOperationException("Служба вернула другой режим подключения. Отключитесь и обновите Proxy.");
+            }
+            Notify("Удалённый доступ включён", $"CMD: {status.ReversePorts!.Command}; VNC: {status.ReversePorts.Vnc}. Сведения — в меню значка.", ToolTipIcon.Warning);
         }
-        finally { _connecting = false; UpdateDisplay(); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested && version != _operationVersion)
+        {
+            AppendRemoteLog("Подключение отменено пользователем.");
+        }
+        catch (Exception error)
+        {
+            AppendRemoteLog($"Подготовка удалённого доступа/подключение завершилось ошибкой ({error.GetType().Name}).");
+            throw;
+        }
+        finally
+        {
+            _connectCancellation = null;
+            try
+            {
+                if (!connected)
+                    await StopRemoteAccessAsync();
+            }
+            finally { _connecting = false; UpdateDisplay(); }
+        }
     }
 
     private async Task DisconnectAsync()
@@ -150,17 +219,28 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
         _disconnecting = true;
+        _connectCancellation?.Cancel();
         ++_operationVersion;
         UpdateDisplay();
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-            var status = await _client.DisconnectAsync(timeout.Token);
+            var disconnect = _client.DisconnectAsync(timeout.Token);
+            Exception? localError = null;
+            try { await StopRemoteAccessAsync(); }
+            catch (Exception error)
+            {
+                localError = error;
+                AppendRemoteLog($"Ошибка остановки локальных сеансов ({error.GetType().Name}); запрос отключения службы продолжается.");
+            }
+            var status = await disconnect;
             ++_operationVersion;
             _serviceUnavailable = false;
             ApplyStatus(status);
             if (status.State != ConnectionState.Disconnected)
                 throw new InvalidOperationException("Не удалось отключить защиту. Проверьте службу и журнал.");
+            if (localError is not null)
+                throw new InvalidOperationException("Прокси отключён, но очистка локального удалённого доступа завершилась с ошибкой.", localError);
         }
         catch (OperationCanceledException)
         {
@@ -179,13 +259,44 @@ internal sealed class TrayApplicationContext : ApplicationContext
             var log = await _client.GetLogAsync(timeout.Token);
             _lastLog = log;
             _lastLogTime = DateTimeOffset.UtcNow;
-            return log;
+            return WithRemoteLog(log);
         }
-        catch (Exception error) when (_lastLog is not null &&
+        catch (Exception error) when ((_lastLog is not null || HasRemoteLog()) &&
             error is IOException or OperationCanceledException or UnauthorizedAccessException or InvalidOperationException)
         {
-            return $"[Сохранённая копия журнала от {_lastLogTime.ToLocalTime():G}; служба не ответила ({error.GetType().Name}).]{Environment.NewLine}{_lastLog}";
+            var message = _lastLog is not null
+                ? $"[Сохранённая копия журнала от {_lastLogTime.ToLocalTime():G}; служба не ответила ({error.GetType().Name}).]{Environment.NewLine}{_lastLog}"
+                : $"[Журнал службы недоступен ({error.GetType().Name}); ниже только локальный журнал.]";
+            return WithRemoteLog(message);
         }
+    }
+
+    private bool HasRemoteLog()
+    {
+        lock (_remoteLogLock) return _remoteLog.Count != 0;
+    }
+
+    private void AppendRemoteLog(string message)
+    {
+        lock (_remoteLogLock)
+        {
+            if (_remoteLog.Count == 100) _remoteLog.Dequeue();
+            _remoteLog.Enqueue($"{DateTimeOffset.UtcNow:O} {message}");
+        }
+    }
+
+    private string WithRemoteLog(string serviceLog)
+    {
+        lock (_remoteLogLock)
+            return serviceLog + "\r\n--- локальный удалённый доступ ---\r\n" + string.Join(Environment.NewLine, _remoteLog);
+    }
+
+    private async Task StopRemoteAccessAsync()
+    {
+        var session = _remoteAccess;
+        _remoteAccess = null;
+        if (session is not null)
+            await session.DisposeAsync();
     }
 
     private void ApplyStatus(ServiceStatus status)
@@ -202,8 +313,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _icon.Icon = _icons.ForStatus(_status?.State, _serviceUnavailable);
         _icon.Text = _serviceUnavailable ? "Proxy — служба недоступна или занята" : _status?.State switch
         {
-            ConnectionState.Connected => "Proxy — подключено",
-            ConnectionState.Blocked or ConnectionState.Faulted => "Proxy — проверьте защиту",
+            ConnectionState.Connected => _status.WithoutVpn ? "Proxy — подключено без VPN (CMD/VNC)" : "Proxy — подключено",
+            ConnectionState.Blocked or ConnectionState.Faulted => _status.WithoutVpn ? "Proxy — ошибка SSH без VPN" : "Proxy — проверьте защиту",
             _ => "Proxy — отключено"
         };
     }
@@ -231,7 +342,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
         if (_status?.State is ConnectionState.Connected or ConnectionState.Blocked or ConnectionState.Faulted &&
-            MessageBox.Show("Соединение и служба продолжат работать. Закрыть значок?", "Proxy",
+            MessageBox.Show(_status.WithoutVpn
+                ? "CMD, VNC и SSH без VPN будут отключены. Закрыть значок?"
+                : "Прокси и служба продолжат работать, но удалённые CMD и VNC будут отключены. Закрыть значок?", "Proxy",
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             return;
         ExitThread();
@@ -241,6 +354,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
     {
         _timer.Stop();
         _timer.Dispose();
+        if (_remoteAccess is { } session)
+        {
+            try { session.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            catch (Exception error) { global::Proxy.Tray.MainForm.ShowError("Не удалось остановить удалённый доступ", error); }
+            _remoteAccess = null;
+        }
         _icon.Visible = false;
         _icon.Dispose();
         _icons.Dispose();

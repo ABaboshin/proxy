@@ -14,6 +14,28 @@ public sealed record ClientProfile(
 {
     public SshProfile ToSshProfile() => new(Name, Host, Port, Username, HostKeyFingerprint, RelayPort);
 
+    internal async Task<byte[]?> ReadPrivateKeyAsync()
+    {
+        if (Authentication != AuthenticationKind.PrivateKey)
+            return null;
+        if (string.IsNullOrWhiteSpace(PrivateKeyPath))
+            throw new ArgumentException("Выберите файл закрытого SSH-ключа.");
+        await using var stream = new FileStream(PrivateKeyPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true);
+        if (stream.Length is <= 0 or > 262144)
+            throw new InvalidDataException("Размер файла ключа должен быть от 1 до 262144 байт.");
+        var key = new byte[checked((int)stream.Length)];
+        try
+        {
+            await stream.ReadExactlyAsync(key).ConfigureAwait(false);
+            return key;
+        }
+        catch
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(key);
+            throw;
+        }
+    }
+
     internal ConnectionCredentials CreateCredentials(byte[]? key, string? passwordOverride, string? passphraseOverride)
     {
         if (Authentication == AuthenticationKind.PrivateKey)
@@ -34,15 +56,16 @@ public sealed record ClientProfile(
 
     public override string ToString() => $"ClientProfile {{ Name = {Name} }}";
 
-    public void Validate()
+    public void Validate(bool withoutVpn = false)
     {
-        ToSshProfile().Validate();
+        ToSshProfile().Validate(requireRelay: !withoutVpn);
         if (!Enum.IsDefined(Authentication))
             throw new ArgumentException("Неизвестный способ входа.");
         if (!string.IsNullOrWhiteSpace(PrivateKeyPath) && !Path.IsPathFullyQualified(PrivateKeyPath))
             throw new ArgumentException("Путь к закрытому ключу должен быть абсолютным.");
-        _ = new SingBoxConfiguration("Proxy Tunnel", Ipv4Address, Ipv6Address, IPAddress.Parse("192.0.2.1"),
-            [], 1, RelayUserId, IPAddress.Parse(DnsServer), Ipv4Only).ToJson();
+        if (!withoutVpn)
+            _ = new SingBoxConfiguration("Proxy Tunnel", Ipv4Address, Ipv6Address, IPAddress.Parse("192.0.2.1"),
+                [], 1, RelayUserId, IPAddress.Parse(DnsServer), Ipv4Only).ToJson();
     }
 }
 

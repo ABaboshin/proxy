@@ -23,14 +23,19 @@ internal class ConnectionProfile(
     val ipv4Only: Boolean,
 ) {
     fun validate() {
-        require(name.isNotBlank()) { "Укажите название профиля." }
-        require(host.isNotBlank() && username.isNotBlank()) { "Укажите SSH-сервер и имя пользователя." }
-        require(port in 1..65535 && relayPort in 1..65535) { "Укажите корректные порты." }
+        validateSsh()
+        require(relayPort in 1..65535) { "Укажите корректный порт ретранслятора." }
         require(relayUserId != UUID(0, 0)) { "Укажите UUID ретранслятора." }
-        require(fingerprintBytes(hostKeyFingerprint) != null) { "Укажите отпечаток ключа SSH в формате SHA256." }
         require(ipv4Address.isNotBlank() && ipv6Address.isNotBlank() && dnsServer.isNotBlank()) {
             "Укажите адреса туннеля и DNS-сервер."
         }
+    }
+
+    fun validateSsh() {
+        require(name.isNotBlank()) { "Укажите название профиля." }
+        require(host.isNotBlank() && username.isNotBlank()) { "Укажите SSH-сервер и имя пользователя." }
+        require(port in 1..65535) { "Укажите корректный порт SSH." }
+        require(fingerprintBytes(hostKeyFingerprint) != null) { "Укажите отпечаток ключа SSH в формате SHA256." }
         when (authentication) {
             "Password" -> require(!password.isNullOrEmpty()) { "Укажите пароль SSH." }
             "PrivateKey" -> require(!privateKey.isNullOrBlank()) { "Укажите содержимое закрытого SSH-ключа." }

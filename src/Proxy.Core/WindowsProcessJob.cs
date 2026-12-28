@@ -31,7 +31,19 @@ internal sealed class WindowsProcessJob : IDisposable
     public void Add(Process process)
     {
         if (!Native.AssignProcessToJobObject(_handle, process.SafeHandle))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not supervise the routing process.");
+        {
+            var error = new Win32Exception(Marshal.GetLastWin32Error(), "Could not supervise the child process.");
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch (Exception cleanupError)
+            {
+                throw new AggregateException(error, cleanupError);
+            }
+            throw error;
+        }
     }
 
     public void Dispose() => _handle.Dispose();

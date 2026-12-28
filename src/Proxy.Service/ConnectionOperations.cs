@@ -11,7 +11,9 @@ internal interface IConnectionOperations
     event Action<string>? LogMessage;
     Task<IPAddress> ResolveAsync(string host, CancellationToken cancellationToken);
     IProtectedFilter Arm(IPAddress address, int port);
-    Task<IProtectedTunnel> ConnectAsync(SshProfile profile, SshCredentials credentials, IPAddress address, CancellationToken cancellationToken);
+    Task<IProtectedTunnel> ConnectAsync(SshProfile profile, SshCredentials credentials, IPAddress address,
+        CancellationToken cancellationToken, bool forwardRelay = true);
+    Task StartReverseAccessAsync(IProtectedTunnel tunnel, ReverseAccessRequest request, CancellationToken cancellationToken);
     Task<IProtectedRouting> StartRoutingAsync(IProtectedTunnel tunnel, IProtectedFilter filter, ConnectRequest request,
         IPAddress address, IPAddress dnsServer, CancellationToken cancellationToken);
 }
@@ -27,6 +29,8 @@ internal interface IProtectedTunnel : IDisposable
     bool IsConnected { get; }
     uint LocalPort { get; }
     Exception? LastError { get; }
+    ReverseAccessPorts? ReversePorts { get; }
+    void StopReverseAccess();
 }
 
 internal interface IProtectedRouting : IAsyncDisposable
@@ -87,8 +91,16 @@ internal sealed class ConnectionOperations : IConnectionOperations
     }
 
     public async Task<IProtectedTunnel> ConnectAsync(SshProfile profile, SshCredentials credentials,
-        IPAddress address, CancellationToken cancellationToken) =>
-        new ProtectedTunnel(await SshTunnel.ConnectToAddressAsync(profile, credentials, address, cancellationToken).ConfigureAwait(false));
+        IPAddress address, CancellationToken cancellationToken, bool forwardRelay = true) =>
+        new ProtectedTunnel(await SshTunnel.ConnectToAddressAsync(profile, credentials, address, cancellationToken, forwardRelay).ConfigureAwait(false));
+
+    public async Task StartReverseAccessAsync(IProtectedTunnel tunnel, ReverseAccessRequest request, CancellationToken cancellationToken)
+    {
+        var ssh = ((ProtectedTunnel)tunnel).Tunnel;
+        LogMessage?.Invoke("Запрос двух случайных обратных портов SSH на 127.0.0.1 сервера.");
+        await ssh.StartReverseAccessAsync(request.CommandPort, request.VncPort, cancellationToken).ConfigureAwait(false);
+        LogMessage?.Invoke($"Обратные порты сервера: CMD=127.0.0.1:{ssh.ReversePorts!.Command}, VNC=127.0.0.1:{ssh.ReversePorts.Vnc}. Доступ без дополнительного пароля; доверяйте всем пользователям SSH-сервера.");
+    }
 
     public async Task<IProtectedRouting> StartRoutingAsync(IProtectedTunnel tunnel, IProtectedFilter filter,
         ConnectRequest request, IPAddress address, IPAddress dnsServer, CancellationToken cancellationToken)
@@ -124,6 +136,8 @@ internal sealed class ConnectionOperations : IConnectionOperations
         public bool IsConnected => Tunnel.IsConnected;
         public uint LocalPort => Tunnel.LocalPort;
         public Exception? LastError => Tunnel.LastError;
+        public ReverseAccessPorts? ReversePorts => Tunnel.ReversePorts;
+        public void StopReverseAccess() => Tunnel.StopReverseAccess();
         public void Dispose() => Tunnel.Dispose();
     }
 

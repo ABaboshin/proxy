@@ -10,10 +10,20 @@ public sealed record ConnectionCredentials(
 
 public sealed record ConnectRequest(
     SshProfile Profile, Guid RelayUserId, string Ipv4Address, string Ipv6Address,
-    string DnsServer, ConnectionCredentials Credentials, bool Ipv4Only = false);
+    string DnsServer, ConnectionCredentials Credentials, bool Ipv4Only = false, ReverseAccessRequest? RemoteAccess = null,
+    bool WithoutVpn = false);
+
+public sealed record ReverseAccessRequest(int CommandPort, int VncPort);
 
 public sealed record ServiceStatus(ConnectionState State, string? ProfileName, bool? KillSwitchArmed, string? Error,
-    ThroughputState? Throughput = null);
+    ThroughputState? Throughput = null)
+{
+    public int ServiceProcessId { get; init; }
+    public int RemoteAccessOwnerProcessId { get; init; }
+    public ReverseAccessPorts? ReversePorts { get; init; }
+    public bool WithoutVpn { get; init; }
+    public bool SupportsWithoutVpn { get; init; }
+}
 
 internal sealed record ServiceRequest(string Operation, ConnectRequest? Connection = null);
 internal sealed record ServiceResponse(bool Success, ServiceStatus? Status = null, string? Log = null, string? Error = null);

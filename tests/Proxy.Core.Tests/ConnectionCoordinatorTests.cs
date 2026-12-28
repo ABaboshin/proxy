@@ -14,6 +14,179 @@ namespace Proxy.Core.Tests;
 
 public class ConnectionCoordinatorTests
 {
+    [Theory]
+    [InlineData(AuthenticationKind.Password)]
+    [InlineData(AuthenticationKind.PrivateKey)]
+    public async Task WithoutVpnConnectsOnlySshAndReversePortsAndDoesNotRequireVpnSettings(AuthenticationKind authentication)
+    {
+        using var endpoints = new RemoteListeners();
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        var key = new byte[] { 1, 2, 3 };
+        var request = endpoints.Request() with
+        {
+            Credentials = authentication == AuthenticationKind.Password ? Request().Credentials :
+                new(AuthenticationKind.PrivateKey, PrivateKey: key)
+        };
+        await using var pipe = new MemoryStream();
+        await PipeProtocol.WriteAsync(pipe, new ServiceRequest("connect", request), CancellationToken.None);
+        pipe.Position = 0;
+        var decoded = await PipeProtocol.ReadAsync<ServiceRequest>(pipe, CancellationToken.None);
+        var status = await coordinator.ConnectAsync(decoded.Connection!, CancellationToken.None, Environment.ProcessId);
+        try
+        {
+            Assert.Equal(ConnectionState.Connected, status.State);
+            Assert.True(status.WithoutVpn);
+            Assert.True(status.SupportsWithoutVpn);
+            Assert.False(status.KillSwitchArmed);
+            Assert.Null(status.Throughput);
+            Assert.NotNull(status.ReversePorts);
+            Assert.False(operations.ForwardRelay);
+            Assert.Null(operations.RoutingRequest);
+            Assert.Equal(["resolve", "ssh", "reverse"], operations.Events);
+            var log = await coordinator.LogAsync(CancellationToken.None);
+            Assert.Contains("без VPN — только SSH, CMD и VNC", log);
+            Assert.DoesNotContain("Защита включена", log);
+            Assert.DoesNotContain("Запуск маршрутизации", log);
+            Assert.DoesNotContain("Локальный порт SSH-переадресации", log);
+            if (authentication == AuthenticationKind.PrivateKey)
+                Assert.Equal(new byte[3], decoded.Connection!.Credentials.PrivateKey);
+        }
+        finally
+        {
+            var disconnected = await coordinator.DisconnectAsync(CancellationToken.None);
+            Assert.Equal(ConnectionState.Disconnected, disconnected.State);
+            Assert.False(disconnected.KillSwitchArmed);
+        }
+        Assert.Equal(["resolve", "ssh", "reverse", "stop-ssh"], operations.Events);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WithoutVpnStartupFailureDoesNotArmProtectionAndClosesSshIfOpened(bool failReverse)
+    {
+        using var endpoints = new RemoteListeners();
+        var operations = new FakeOperations { FailSsh = !failReverse, ReverseError = failReverse ? new SshException("private server message") : null };
+        var coordinator = new ConnectionCoordinator(operations);
+        var status = await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId);
+        Assert.Equal(ConnectionState.Disconnected, status.State);
+        Assert.False(status.KillSwitchArmed);
+        Assert.Null(status.ReversePorts);
+        Assert.NotNull(status.Error);
+        Assert.Equal(failReverse ? ["resolve", "ssh", "reverse", "stop-ssh"] : new[] { "resolve", "ssh" }, operations.Events);
+        Assert.DoesNotContain("private server message", await coordinator.LogAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task WithoutVpnSshLossDoesNotBlockInternetAndAllowsReconnection()
+    {
+        using var endpoints = new RemoteListeners();
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        Assert.Equal(ConnectionState.Connected,
+            (await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId)).State);
+        operations.Tunnel.Connected = false;
+        var lost = await WaitForState(coordinator, ConnectionState.Disconnected);
+        Assert.False(lost.KillSwitchArmed);
+        Assert.NotNull(lost.Error);
+        Assert.Null(lost.ReversePorts);
+        Assert.Contains("Обычное подключение к интернету не изменялось", await coordinator.LogAsync(CancellationToken.None));
+        operations.Tunnel.Connected = true;
+        try
+        {
+            Assert.Equal(ConnectionState.Connected,
+                (await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId)).State);
+        }
+        finally { await coordinator.DisconnectAsync(CancellationToken.None); }
+        Assert.DoesNotContain("arm", operations.Events);
+        Assert.DoesNotContain("route", operations.Events);
+    }
+
+    [Fact]
+    public async Task WithoutVpnClosesSshWhenTheOwningTrayListenersDisappear()
+    {
+        using var endpoints = new RemoteListeners();
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        Assert.Equal(ConnectionState.Connected,
+            (await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId)).State);
+        endpoints.Dispose();
+        var status = await WaitForState(coordinator, ConnectionState.Disconnected);
+        Assert.False(status.KillSwitchArmed);
+        Assert.Equal(0, status.RemoteAccessOwnerProcessId);
+        Assert.Null(status.ReversePorts);
+        Assert.Equal(["resolve", "ssh", "reverse", "stop-ssh"], operations.Events);
+    }
+
+    [Fact]
+    public async Task WithoutVpnRequiresReverseAccessEndpoints()
+    {
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        var status = await coordinator.ConnectAsync(Request() with { WithoutVpn = true }, CancellationToken.None);
+        Assert.Equal(ConnectionState.Disconnected, status.State);
+        Assert.Contains("проверка конфигурации", status.Error);
+        Assert.Empty(operations.Events);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(int.MaxValue)]
+    public async Task ReverseAccessCannotForwardAnotherProcessesListeners(int callerProcessId)
+    {
+        using var command = new TcpListener(IPAddress.Loopback, 0);
+        using var viewer = new TcpListener(IPAddress.Loopback, 0);
+        command.Start();
+        viewer.Start();
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        var request = Request() with { RemoteAccess = new(((IPEndPoint)command.LocalEndpoint).Port, ((IPEndPoint)viewer.LocalEndpoint).Port) };
+        var status = await coordinator.ConnectAsync(request, CancellationToken.None, callerProcessId);
+        Assert.Equal(ConnectionState.Disconnected, status.State);
+        Assert.Contains("UnauthorizedAccessException", status.Error);
+        Assert.Empty(operations.Events);
+        Assert.Equal(0, status.RemoteAccessOwnerProcessId);
+    }
+
+    [Fact]
+    public async Task LosingTheTrayListenersClosesOnlyReverseAccessAndKeepsProxyConnected()
+    {
+        using var command = new TcpListener(IPAddress.Loopback, 0);
+        using var viewer = new TcpListener(IPAddress.Loopback, 0);
+        command.Start();
+        viewer.Start();
+        var operations = new FakeOperations();
+        operations.Tunnel.Ports = new(45001, 45002);
+        var coordinator = new ConnectionCoordinator(operations);
+        var request = Request() with { RemoteAccess = new(((IPEndPoint)command.LocalEndpoint).Port, ((IPEndPoint)viewer.LocalEndpoint).Port) };
+        try
+        {
+            var connected = await coordinator.ConnectAsync(request, CancellationToken.None, Environment.ProcessId);
+            Assert.Equal(Environment.ProcessId, connected.RemoteAccessOwnerProcessId);
+            Assert.Equal(operations.Tunnel.Ports, connected.ReversePorts);
+            command.Stop();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            ServiceStatus status;
+            do
+            {
+                await Task.Delay(20, timeout.Token);
+                status = await coordinator.StatusAsync(timeout.Token);
+            } while (status.RemoteAccessOwnerProcessId != 0);
+            Assert.Equal(ConnectionState.Connected, status.State);
+            Assert.Null(status.ReversePorts);
+            Assert.True(operations.Tunnel.ReverseStopped);
+            Assert.DoesNotContain("stop-ssh", operations.Events);
+            Assert.Contains("прокси продолжает работать", await coordinator.LogAsync(timeout.Token));
+        }
+        finally
+        {
+            var disconnected = await coordinator.DisconnectAsync(CancellationToken.None);
+            Assert.Equal(0, disconnected.RemoteAccessOwnerProcessId);
+            Assert.Null(disconnected.ReversePorts);
+        }
+    }
+
     [Fact]
     public async Task BackgroundInterfaceCleanupMessagesRemainAvailableWhileDisconnected()
     {
@@ -444,6 +617,21 @@ public class ConnectionCoordinatorTests
         Guid.NewGuid(), "172.29.0.1/30", "fd00:1234::1/126", "1.1.1.1",
         new ConnectionCredentials(AuthenticationKind.Password, Password: "password"));
 
+    private sealed class RemoteListeners : IDisposable
+    {
+        private readonly TcpListener _command = new(IPAddress.Loopback, 0), _viewer = new(IPAddress.Loopback, 0);
+        public RemoteListeners() { _command.Start(); _viewer.Start(); }
+        public ConnectRequest Request() => ConnectionCoordinatorTests.Request() with
+        {
+            WithoutVpn = true,
+            Profile = ConnectionCoordinatorTests.Request().Profile with { RelayPort = 0 },
+            RelayUserId = Guid.Empty,
+            Ipv4Address = "", Ipv6Address = "", DnsServer = "",
+            RemoteAccess = new(((IPEndPoint)_command.LocalEndpoint).Port, ((IPEndPoint)_viewer.LocalEndpoint).Port)
+        };
+        public void Dispose() { _command.Stop(); _viewer.Stop(); }
+    }
+
     private static async Task<ServiceStatus> WaitForState(ConnectionCoordinator coordinator, ConnectionState expected)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -466,6 +654,8 @@ public class ConnectionCoordinatorTests
         public Exception? RoutingError;
         public bool FailArmCleanup;
         public bool HoldSsh;
+        public bool? ForwardRelay;
+        public Exception? ReverseError;
         public readonly TaskCompletionSource SshStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ConnectRequest? RoutingRequest;
         public FakeFilter Filter { get; }
@@ -490,15 +680,26 @@ public class ConnectionCoordinatorTests
                 throw new AggregateException(new InvalidOperationException());
             return Filter;
         }
-        public async Task<IProtectedTunnel> ConnectAsync(SshProfile profile, SshCredentials credentials, IPAddress address, CancellationToken cancellationToken)
+        public async Task<IProtectedTunnel> ConnectAsync(SshProfile profile, SshCredentials credentials, IPAddress address,
+            CancellationToken cancellationToken, bool forwardRelay = true)
         {
             Events.Add("ssh");
+            ForwardRelay = forwardRelay;
+            Tunnel.HasLocalRelay = forwardRelay;
             SshStarted.TrySetResult();
             if (HoldSsh)
                 await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             if (SshError is not null || FailSsh)
                 throw SshError ?? new InvalidOperationException("private credential", new Win32Exception(5));
             return Tunnel;
+        }
+        public Task StartReverseAccessAsync(IProtectedTunnel tunnel, ReverseAccessRequest request, CancellationToken cancellationToken)
+        {
+            Events.Add("reverse");
+            if (ReverseError is not null)
+                return Task.FromException(ReverseError);
+            Tunnel.Ports ??= new(45001, 45002);
+            return Task.CompletedTask;
         }
         public Task<IProtectedRouting> StartRoutingAsync(IProtectedTunnel tunnel, IProtectedFilter filter, ConnectRequest request,
             IPAddress address, IPAddress dnsServer, CancellationToken cancellationToken)
@@ -520,10 +721,15 @@ public class ConnectionCoordinatorTests
     }
     private sealed class FakeTunnel(List<string> events) : IProtectedTunnel
     {
+        public ReverseAccessPorts? Ports;
+        public bool ReverseStopped;
+        public bool HasLocalRelay = true;
+        public ReverseAccessPorts? ReversePorts => Ports;
+        public void StopReverseAccess() { Ports = null; ReverseStopped = true; }
         public volatile bool Connected = true;
         public volatile Exception? Error;
         public bool IsConnected => Connected;
-        public uint LocalPort => 12345;
+        public uint LocalPort => HasLocalRelay ? 12345u : throw new InvalidOperationException("No relay in SSH-only mode.");
         public Exception? LastError => Error;
         public void Dispose() => events.Add("stop-ssh");
     }

@@ -13,14 +13,20 @@ public class SshProfileTests
     [Theory]
     [InlineData(0)]
     [InlineData(65536)]
-    public void RejectsInvalidSshPort(int port) =>
+    public void RejectsInvalidSshPort(int port)
+    {
         Assert.Throws<ArgumentOutOfRangeException>(() => (ValidProfile() with { Port = port }).Validate());
+        Assert.Throws<ArgumentOutOfRangeException>(() => (ValidProfile() with { Port = port }).Validate(requireRelay: false));
+    }
 
     [Theory]
     [InlineData(0)]
     [InlineData(65536)]
-    public void RejectsInvalidRelayPort(int port) =>
+    public void RejectsInvalidRelayPort(int port)
+    {
         Assert.Throws<ArgumentOutOfRangeException>(() => (ValidProfile() with { RelayPort = port }).Validate());
+        (ValidProfile() with { RelayPort = port }).Validate(requireRelay: false);
+    }
 
     [Fact]
     public void RejectsMissingHostKey() =>
@@ -33,14 +39,26 @@ public class SshProfileTests
         Assert.DoesNotContain("secret", new PrivateKeyCredentials("key", "secret").ToString());
     }
 
-    [Fact]
-    public async Task CanceledConnectDoesNotRegisterAForwardOnAnUnopenedSession()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CanceledConnectDoesNotRegisterAForwardOnAnUnopenedSession(bool forwardRelay)
     {
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            SshTunnel.ConnectToAddressAsync(ValidProfile(), new PasswordCredentials("password"),
-                IPAddress.Parse("203.0.113.1"), cancellation.Token));
+            SshTunnel.ConnectToAddressAsync(ValidProfile() with { RelayPort = forwardRelay ? 18080 : 0 }, new PasswordCredentials("password"),
+                IPAddress.Parse("203.0.113.1"), cancellation.Token, forwardRelay));
+    }
+
+    [Fact]
+    public async Task SshOnlyConnectDoesNotAttachOrStartALocalRelayForward()
+    {
+        var client = DispatchProxy.Create<ISshClient, RecordingSshClient>();
+        var recording = (RecordingSshClient)client;
+        recording.Connected.SetResult();
+        await SshTunnel.ConnectAndStartForwardAsync(client, null, CancellationToken.None);
+        Assert.Equal(["connect"], recording.Events);
     }
 
     [Fact]

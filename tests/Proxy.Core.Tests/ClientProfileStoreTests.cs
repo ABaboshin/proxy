@@ -19,6 +19,19 @@ public sealed class ClientProfileStoreTests : IDisposable
     }
 
     [Fact]
+    public void WithoutVpnProfileValidationIgnoresOnlyUnusedRoutingFields()
+    {
+        var profile = Profile("SSH") with
+        {
+            RelayPort = 0, RelayUserId = Guid.Empty, Ipv4Address = "", Ipv6Address = "", DnsServer = ""
+        };
+        profile.Validate(withoutVpn: true);
+        Assert.Throws<ArgumentOutOfRangeException>(() => profile.Validate());
+        Assert.Throws<ArgumentException>(() => (profile with { Username = "" }).Validate(withoutVpn: true));
+        Assert.Throws<ArgumentException>(() => (profile with { HostKeyFingerprint = "" }).Validate(withoutVpn: true));
+    }
+
+    [Fact]
     public async Task CopiesInitialProfilesOnlyOnFirstRun()
     {
         var seed = new ClientProfileStore(_seed);
@@ -125,6 +138,20 @@ public sealed class ClientProfileStoreTests : IDisposable
         var store = new ClientProfileStore(_user);
         await store.SaveAsync([Profile("Ключ") with { Authentication = AuthenticationKind.PrivateKey, PrivateKeyPath = null }]);
         Assert.Null(Assert.Single(await ClientProfileStore.ReadAsync(_user)).PrivateKeyPath);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(262144)]
+    [InlineData(262145)]
+    public async Task SharedPrivateKeyLoaderPreservesFileSizeLimits(int length)
+    {
+        await File.WriteAllBytesAsync(_seed, new byte[length]);
+        var profile = Profile("Ключ") with { Authentication = AuthenticationKind.PrivateKey, PrivateKeyPath = _seed };
+        if (length == 262144)
+            Assert.Equal(length, (await profile.ReadPrivateKeyAsync())!.Length);
+        else
+            await Assert.ThrowsAsync<InvalidDataException>(() => profile.ReadPrivateKeyAsync());
     }
 
     [Fact]

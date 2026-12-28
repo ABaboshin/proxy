@@ -7,12 +7,13 @@ namespace Proxy.Core;
 public sealed class SshTunnel : IDisposable
 {
     private readonly SshClient _client;
-    private readonly ForwardedPortLocal _forward;
+    private readonly ForwardedPortLocal? _forward;
     private readonly PrivateKeyFile? _key;
+    private readonly List<ForwardedPortRemote> _reverse = [];
     private Exception? _lastError;
     private bool _disposed;
 
-    private SshTunnel(SshClient client, ForwardedPortLocal forward, PrivateKeyFile? key, IPAddress? remoteAddress, int remotePort)
+    private SshTunnel(SshClient client, ForwardedPortLocal? forward, PrivateKeyFile? key, IPAddress? remoteAddress, int remotePort)
     {
         _client = client;
         _forward = forward;
@@ -20,15 +21,18 @@ public sealed class SshTunnel : IDisposable
         RemoteAddress = remoteAddress;
         RemotePort = remotePort;
         _client.ErrorOccurred += OnError;
-        _forward.Exception += OnError;
+        if (_forward is not null)
+            _forward.Exception += OnError;
     }
 
-    public bool IsConnected => !_disposed && _client.IsConnected && _forward.IsStarted;
+    public bool IsConnected => !_disposed && _client.IsConnected && (_forward is null || _forward.IsStarted) &&
+        (ReversePorts is null || _reverse.All(port => port.IsStarted));
 
     public IPAddress? RemoteAddress { get; }
     public int RemotePort { get; }
 
     public Exception? LastError => Volatile.Read(ref _lastError);
+    public ReverseAccessPorts? ReversePorts { get; private set; }
 
     public event EventHandler<ExceptionEventArgs>? ErrorOccurred;
 
@@ -37,7 +41,7 @@ public sealed class SshTunnel : IDisposable
         get
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            return _forward.BoundPort;
+            return (_forward ?? throw new InvalidOperationException("The SSH session has no local relay forward.")).BoundPort;
         }
     }
 
@@ -46,27 +50,27 @@ public sealed class SshTunnel : IDisposable
     {
         ArgumentNullException.ThrowIfNull(profile);
         IPAddress.TryParse(profile.Host, out var remoteAddress);
-        return ConnectCoreAsync(profile, credentials, profile.Host, remoteAddress, cancellationToken);
+        return ConnectCoreAsync(profile, credentials, profile.Host, remoteAddress, true, cancellationToken);
     }
 
     public static Task<SshTunnel> ConnectToAddressAsync(
         SshProfile profile, SshCredentials credentials, IPAddress address,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool forwardRelay = true)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(address);
         if (IPAddress.IsLoopback(address) || address.Equals(IPAddress.Any) || address.Equals(IPAddress.IPv6Any))
             throw new ArgumentException("The SSH server must be a remote IP address.", nameof(address));
-        return ConnectCoreAsync(profile, credentials, address.ToString(), address, cancellationToken);
+        return ConnectCoreAsync(profile, credentials, address.ToString(), address, forwardRelay, cancellationToken);
     }
 
     private static async Task<SshTunnel> ConnectCoreAsync(
         SshProfile profile, SshCredentials credentials, string host, IPAddress? remoteAddress,
-        CancellationToken cancellationToken)
+        bool forwardRelay, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(profile);
         ArgumentNullException.ThrowIfNull(credentials);
-        profile.Validate();
+        profile.Validate(requireRelay: forwardRelay);
 
         PrivateKeyFile? key = null;
         SshClient? client = null;
@@ -99,7 +103,8 @@ public sealed class SshTunnel : IDisposable
                 hostKeyMismatch = !args.CanTrust;
             };
 
-            forward = new ForwardedPortLocal(IPAddress.Loopback.ToString(), 0, "127.0.0.1", (uint)profile.RelayPort);
+            if (forwardRelay)
+                forward = new ForwardedPortLocal(IPAddress.Loopback.ToString(), 0, "127.0.0.1", (uint)profile.RelayPort);
             tunnel = new SshTunnel(client, forward, key, remoteAddress, profile.Port);
 
             await ConnectAndStartForwardAsync(client, forward, cancellationToken).ConfigureAwait(false);
@@ -137,12 +142,15 @@ public sealed class SshTunnel : IDisposable
     }
 
     internal static async Task ConnectAndStartForwardAsync(
-        ISshClient client, ForwardedPort forward, CancellationToken cancellationToken)
+        ISshClient client, ForwardedPort? forward, CancellationToken cancellationToken)
     {
         await client.ConnectAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        client.AddForwardedPort(forward);
-        forward.Start();
+        if (forward is not null)
+        {
+            client.AddForwardedPort(forward);
+            forward.Start();
+        }
         cancellationToken.ThrowIfCancellationRequested();
     }
 
@@ -154,6 +162,56 @@ public sealed class SshTunnel : IDisposable
             : new PrivateKeyFile(stream, credentials.Passphrase);
     }
 
+    public async Task StartReverseAccessAsync(int commandPort, int vncPort, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (commandPort is < 1 or > 65535 || vncPort is < 1 or > 65535 || commandPort == vncPort)
+            throw new ArgumentException("Distinct local command and VNC ports are required.");
+        if (_reverse.Count != 0)
+            throw new InvalidOperationException("Reverse forwarding has already been configured.");
+        try
+        {
+            await Task.Run(() =>
+            {
+                foreach (var target in new[] { commandPort, vncPort })
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var forward = new ForwardedPortRemote(IPAddress.Loopback, 0, IPAddress.Loopback, (uint)target);
+                    _reverse.Add(forward);
+                    forward.Exception += OnError;
+                    _client.AddForwardedPort(forward);
+                    forward.Start();
+                    if (!forward.IsStarted || forward.BoundPort is 0 or > 65535)
+                        throw new InvalidOperationException("The SSH server did not allocate a reverse port.");
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (_reverse[0].BoundPort == _reverse[1].BoundPort)
+                    throw new InvalidOperationException("The SSH server allocated duplicate reverse ports.");
+                ReversePorts = new(_reverse[0].BoundPort, _reverse[1].BoundPort);
+            }, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            try { StopReverseAccess(); }
+            catch (Exception cleanupError) { throw new AggregateException(error, cleanupError); }
+            throw;
+        }
+    }
+
+    public void StopReverseAccess()
+    {
+        ReversePorts = null;
+        var errors = new List<Exception>();
+        foreach (var forward in _reverse)
+        {
+            forward.Exception -= OnError;
+            try { forward.Dispose(); }
+            catch (Exception error) { errors.Add(error); }
+        }
+        if (errors.Count != 0)
+            throw new AggregateException("Could not close the reverse SSH ports.", errors);
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -161,10 +219,15 @@ public sealed class SshTunnel : IDisposable
 
         _disposed = true;
         _client.ErrorOccurred -= OnError;
-        _forward.Exception -= OnError;
+        if (_forward is not null)
+            _forward.Exception -= OnError;
         try
         {
-            _forward.Dispose();
+            try
+            {
+                StopReverseAccess();
+            }
+            finally { _forward?.Dispose(); }
         }
         finally
         {

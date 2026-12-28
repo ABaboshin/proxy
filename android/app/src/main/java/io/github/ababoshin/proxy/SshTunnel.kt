@@ -2,6 +2,7 @@ package io.github.ababoshin.proxy
 
 import android.net.VpnService
 import com.jcraft.jsch.HostKey
+import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.HostKeyRepository
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
@@ -29,6 +30,45 @@ internal class SshTunnel private constructor(
     companion object {
         fun connect(service: VpnService, profile: ConnectionProfile): SshTunnel {
             profile.validate()
+            return connect(profile, profile.relayPort, ProtectedSocketFactory(protect = {
+                check(service.protect(it)) { "Не удалось исключить SSH-соединение из VPN." }
+            })) {}
+        }
+
+        fun connectVnc(profile: ConnectionProfile, remotePort: Int, register: (AutoCloseable) -> Unit): SshVncChannel {
+            require(remotePort in 1..65535) { "Укажите обратный VNC-порт от 1 до 65535." }
+            profile.validateSsh()
+            val session = connectSession(profile, ProtectedSocketFactory(ProxyVpnService::protectViewerSocket, register), register)
+            try {
+                val channel = session.openChannel("direct-tcpip") as ChannelDirectTCPIP
+                channel.setHost("127.0.0.1")
+                channel.setPort(remotePort)
+                channel.setOrgIPAddress("127.0.0.1")
+                channel.setOrgPort(0)
+                val result = SshVncChannel(session, channel)
+                register(result)
+                channel.connect(15000)
+                return result
+            } catch (error: Exception) {
+                session.disconnect()
+                throw error
+            }
+        }
+
+        private fun connect(profile: ConnectionProfile, remotePort: Int, sockets: SocketFactory,
+                            register: (AutoCloseable) -> Unit): SshTunnel {
+            val session = connectSession(profile, sockets, register)
+            try {
+                val localPort = session.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", remotePort)
+                return SshTunnel(session, localPort)
+            } catch (error: Exception) {
+                session.disconnect()
+                throw error
+            }
+        }
+
+        private fun connectSession(profile: ConnectionProfile, sockets: SocketFactory,
+                                   register: (AutoCloseable) -> Unit): Session {
             val expected = requireNotNull(ConnectionProfile.fingerprintBytes(profile.hostKeyFingerprint))
             val ssh = JSch()
             ssh.hostKeyRepository = FingerprintRepository(expected)
@@ -44,19 +84,33 @@ internal class SshTunnel private constructor(
             }
             val session = ssh.getSession(profile.username, profile.host, profile.port)
             session.setConfig("StrictHostKeyChecking", "yes")
-            session.setSocketFactory(ProtectedSocketFactory(service))
+            session.setSocketFactory(sockets)
             if (profile.authentication == "Password") session.setPassword(profile.password)
             session.setServerAliveInterval(15000)
             session.setServerAliveCountMax(3)
             try {
+                register(AutoCloseable { session.disconnect() })
                 session.connect(15000)
-                val localPort = session.setPortForwardingL("127.0.0.1", 0, "127.0.0.1", profile.relayPort)
-                return SshTunnel(session, localPort)
+                return session
             } catch (error: Exception) {
                 session.disconnect()
                 throw error
             }
         }
+    }
+}
+
+internal interface VncTransport : AutoCloseable {
+    val input: InputStream
+    val output: OutputStream
+}
+
+internal class SshVncChannel(private val session: Session, private val channel: ChannelDirectTCPIP) : VncTransport {
+    override val input: InputStream = channel.inputStream
+    override val output: OutputStream = channel.outputStream
+    override fun close() {
+        try { channel.disconnect() }
+        finally { session.disconnect() }
     }
 }
 
@@ -97,12 +151,14 @@ internal object SshFailure {
     }
 }
 
-private class ProtectedSocketFactory(private val service: VpnService) : SocketFactory {
+private class ProtectedSocketFactory(private val protect: (Socket) -> Unit,
+                                     private val register: (AutoCloseable) -> Unit = {}) : SocketFactory {
     override fun createSocket(host: String, port: Int): Socket {
         val socket = Socket()
         try {
+            register(socket)
             socket.bind(InetSocketAddress(0))
-            check(service.protect(socket)) { "Не удалось исключить SSH-соединение из VPN." }
+            protect(socket)
             socket.connect(InetSocketAddress(host, port), 15000)
             return socket
         } catch (error: Exception) {

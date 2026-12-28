@@ -20,6 +20,11 @@ internal static class Program
         }
 
         ApplicationConfiguration.Initialize();
+        if (args.Length == 1 && args[0] == "--vnc-helper")
+        {
+            Application.Run(new VncViewerForm());
+            return 0;
+        }
         using var singleInstance = new Mutex(true, @"Local\Proxy.Tray", out var ownsMutex);
         if (!ownsMutex)
         {

@@ -113,7 +113,7 @@ including on a crash, so traffic can then use the regular network.
 
 The MSI targets 64-bit Windows 10 and 11. It includes the .NET runtime,
 sing-box 1.14.9, Wintun 0.14.1, the service, tray application, and connection
-configuration. The build downloads the two pinned official archives, verifies
+configuration, and UltraVNC 1.8.3.2 server/viewer. The build downloads pinned archives, verifies
 their SHA-256 hashes, and includes their licenses. The installer configures the
 service for automatic startup, launches the tray without elevation after an
 interactive install or upgrade, and starts the tray at each user's Windows
@@ -205,6 +205,92 @@ its timestamp and an explicit warning; it may be incomplete.
 The copied log reserves space for service events even when sing-box is busy;
 it includes the local SSH forwarding port and sanitized SSH error types.
 
+## Windows reverse CMD and VNC access
+
+Every connection started from the Windows tray automatically requests two
+different random reverse SSH ports. The menu **Порты удалённого доступа...**
+and copied connection log show the assigned CMD/VNC ports. Ports change on
+reconnect. Android does not create these reverse ports; its built-in VNC viewer
+can connect to a Windows client's VNC port.
+
+On Windows, **Подключить** retains the system-wide VPN/proxy behavior.
+**Подключить без VPN** opens only SSH and the same reverse CMD/VNC ports.
+It does not start sing-box, create a TUN adapter or relay listener, enable the
+kill switch, or change routes, DNS settings or firewall rules. A server-side
+VLESS relay, its UUID and the VPN address/DNS fields are not used for this
+connection action. SSH authentication and pinned host-key verification are
+unchanged. The connection status and tray tooltip explicitly say **без VPN**.
+VPN traffic counters and throughput notifications are not used in this mode.
+
+The shared Windows service still permits only one active connection: disconnect
+before switching modes. **Отключить** closes either mode. In SSH-only mode,
+exiting/signing out of the owning tray or losing SSH also closes the SSH session
+and remote access, without blocking or changing the ordinary network connection.
+In normal VPN mode, exiting the tray still leaves the system proxy running.
+The existing **Proxy VNC** viewer helper works with either mode.
+
+**No additional command or VNC password is requested through these ports.**
+Anyone who can reach them on the SSH server can execute commands and control
+the connected Windows user's desktop. Trust every user and process on that
+server. Use a private, trusted SSH server; do not expose these ports publicly.
+The SSH server must allow both local and remote forwarding
+(`AllowTcpForwarding yes` with OpenSSH) and have **`GatewayPorts no`**.
+The client requests a `127.0.0.1` binding, but cannot override the server's
+binding policy: `GatewayPorts yes` can expose the ports on public interfaces.
+Firewall/security-group rules should also prevent public access.
+
+Commands and UltraVNC run as the user who clicked Connect, never as the
+LocalSystem service and never elevated. Starting the tray elevated is rejected
+for this feature. UltraVNC server/viewer and capture DLLs are bundled; no VNC
+service or display driver is installed. A private, per-session backend password
+and user-restricted configuration protect the local VNC backend. The tray's
+loopback gateways check that their TCP peer is the Proxy service; the service
+checks that the destination listeners belong to the actual named-pipe caller.
+These checks do not protect against administrators or LocalSystem.
+
+On the SSH server, a line-oriented command session can be opened with:
+
+```sh
+nc 127.0.0.1 <CMD-port>
+```
+
+Enter ordinary commands, and `exit` to close the session. The transport is
+UTF-8 text with Windows OEM-code-page conversion, not a PTY/full console:
+full-screen console programs, binary streams and interactive Ctrl+C are not
+supported. Up to eight sessions of each type are allowed. Commands and their
+output are not recorded in the connection log.
+
+On the viewing Windows PC, install the same private MSI and start **Proxy VNC**
+from the Start menu (or select **Подключиться к удалённому VNC...** in the tray).
+Select the same SSH server profile and enter the connected client's reverse
+VNC port. The helper supports SSH password/key/passphrase authentication and
+the profile's pinned host key. It opens a loopback local SSH forward, launches
+the bundled viewer and keeps the tunnel alive until the viewer/helper closes
+or SSH fails. The viewing PC does not need to activate the system proxy.
+As with a conventional SSH local forward, other local users on the viewing PC
+can reach its temporary loopback port; use a trusted viewing PC.
+
+Alternatively, on a viewing PC with SSH and a VNC viewer:
+
+```sh
+ssh -N -L 15900:127.0.0.1:<VNC-port> user@ssh-server
+# In the viewer, connect to 127.0.0.1, TCP port 15900.
+```
+
+Disconnecting Proxy, signing out or exiting/crashing the owning tray stops its
+CMD/VNC processes and sessions. The service monitors listener ownership and
+closes the reverse SSH ports when the owning tray disappears; normal VPN mode
+keeps the existing system proxy running, while SSH-only mode closes SSH too.
+Restarting the tray does not reactivate
+remote access for an existing connection: disconnect/reconnect to enable it.
+VNC cannot operate the UAC secure desktop, sign-in screen or another Windows
+user's session. Locked/session-switched desktop behavior depends on UltraVNC;
+unlock the initiating user's session for ordinary desktop control.
+
+The MSI includes the unmodified UltraVNC 1.8.3.2 corresponding-source archive
+and GPL license under `service\licenses`. Preserve these when distributing;
+the existing GPL obligations for sing-box also continue to apply.
+
 ## Android
 
 The Android application supports Android 12 and later (API 31+, ARM64 and
@@ -225,6 +311,44 @@ or credentials into the log. Conventional DNS is sent directly, unencrypted, to 
 configured DNS server; it is not private from the local network or DNS
 provider. Unexpected connection failure disconnects the VPN and permits
 ordinary networking. There is no kill switch or always-on VPN support.
+
+### Built-in Android VNC viewer
+
+Select **Подключиться к VNC…** on the main screen. Choose the same SSH-server
+profile used by the connected Windows PC and enter its reverse VNC port from
+the Windows tray menu/log. Press **Подключить VNC**. No separate viewer app or
+Android VPN permission is needed, and this action does not start the VPN or
+the VLESS relay. Saved SSH password/private-key/passphrase credentials and the
+pinned server host key are reused.
+
+The viewer opens an SSH `direct-tcpip` channel to `127.0.0.1:<VNC-port>` on the
+server, equivalent to the Windows helper's local forwarding but without
+exposing an unauthenticated listener on the phone. If Proxy's VPN is already
+running, its service excludes the viewer's SSH socket from that VPN; the VPN
+itself continues unchanged.
+
+Tap/drag to control the mouse; pinch to zoom. **Перемещение** toggles panning,
+**Вписать** resets the view, and **Правая кнопка** makes the next tap a right
+click. **Вверх/Вниз** scroll the remote desktop. **Клавиатура** opens a private
+text field: type and press **Ввести** to send up to 4096 characters, including
+Cyrillic; use the separate Enter/Tab/Backspace/Esc buttons as needed. Physical
+keyboard input is supported when the remote screen has focus. Secure Windows
+desktops/UAC remain subject to the restrictions of the user-mode VNC server;
+sending Ctrl+Alt+Del does not bypass them.
+
+Closing/backgrounding the VNC screen closes its SSH channel and connection;
+rotation preserves the open screen. This is intentionally a foreground-only
+viewer, not a background remote-access service. Desktop screenshots and
+Android's recent-app preview are protected; clipboard contents are not
+automatically exchanged. **Журнал** copies the connection log, not remote
+keystrokes or screen data. All viewer UI/errors are in Russian.
+
+The initial viewer supports the Windows Proxy gateway's RFB 3.8/no-additional-
+password negotiation over pinned SSH, Raw/Zlib/CopyRect updates, and desktop
+resizing. It rejects a port requiring separate VNC authentication. Frames are
+bounded to 4096 pixels per side and 8,388,608 total pixels; this is a basic
+desktop viewer, not a high-frame-rate video client. The SSH-server trust and
+loopback-binding requirements in the Windows VNC section still apply.
 
 By default the build embeds `packaging\connection.json`. For Android key
 authentication use `"authentication": "PrivateKey"` and the complete

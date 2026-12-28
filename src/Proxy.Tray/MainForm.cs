@@ -18,6 +18,7 @@ internal sealed class MainForm : Form
     private readonly ComboBox _authentication = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
     private readonly Label _status = new() { AutoSize = true, Text = "Проверка службы..." };
     private readonly Button _connectButton = new() { Text = "Подключить", AutoSize = true };
+    private readonly Button _connectWithoutVpnButton = new() { Text = "Подключить без VPN", AutoSize = true };
     private readonly Button _disconnectButton = new() { Text = "Отключить", AutoSize = true };
     private List<ClientProfile> _items = [];
     private bool _updating;
@@ -85,6 +86,7 @@ internal sealed class MainForm : Form
         AddButton(buttons, "Сохранить профиль", async (_, _) => await SaveAsync());
         AddButton(buttons, "Удалить профиль", async (_, _) => await DeleteAsync());
         buttons.Controls.Add(_connectButton);
+        buttons.Controls.Add(_connectWithoutVpnButton);
         buttons.Controls.Add(_disconnectButton);
         AddButton(buttons, "Скопировать журнал", async (_, _) => await CopyLogAsync());
         AddButton(buttons, "Скрыть", (_, _) => Hide());
@@ -93,6 +95,7 @@ internal sealed class MainForm : Form
         _profiles.SelectedIndexChanged += (_, _) => SelectProfile();
         _authentication.SelectedIndexChanged += (_, _) => UpdateAuthentication();
         _connectButton.Click += async (_, _) => await ConnectAsync();
+        _connectWithoutVpnButton.Click += async (_, _) => await ConnectAsync(withoutVpn: true);
         _disconnectButton.Click += async (_, _) => await _disconnect();
         NewProfile();
     }
@@ -111,14 +114,16 @@ internal sealed class MainForm : Form
         {
             ConnectionState.Disconnected => "Отключено.",
             ConnectionState.Connecting => "Подключение...",
-            ConnectionState.Connected => $"Подключено: {status.ProfileName}",
+            ConnectionState.Connected => $"Подключено{(status.WithoutVpn ? " без VPN (CMD/VNC)" : "")}: {status.ProfileName}",
             ConnectionState.Blocked => "Соединение прервано. Проверьте защиту и журнал.",
             ConnectionState.Disconnecting => "Отключение...",
-            ConnectionState.Faulted => "Неизвестное состояние защиты. Проверьте службу.",
+            ConnectionState.Faulted => status.WithoutVpn ? "Ошибка завершения SSH без VPN. Проверьте службу и журнал." :
+                "Неизвестное состояние защиты. Проверьте службу.",
             _ => "Проверка службы..."
         };
         _connectButton.Enabled = _ready && !connecting && !disconnecting && !loading && !serviceUnavailable &&
                                  status?.State == ConnectionState.Disconnected;
+        _connectWithoutVpnButton.Enabled = _connectButton.Enabled;
         _disconnectButton.Enabled = !disconnecting && (connecting || serviceUnavailable ||
             status?.State is ConnectionState.Connecting or ConnectionState.Connected or ConnectionState.Disconnecting or
                 ConnectionState.Blocked or ConnectionState.Faulted);
@@ -178,15 +183,15 @@ internal sealed class MainForm : Form
         _password.Enabled = !key;
     }
 
-    private ClientProfile ReadProfile()
+    private ClientProfile ReadProfile(bool withoutVpn = false)
     {
         var authentication = _authentication.SelectedIndex == 1 ? AuthenticationKind.PrivateKey : AuthenticationKind.Password;
         var saved = _profiles.SelectedIndex >= 0 ? _items[_profiles.SelectedIndex] : null;
         var profile = new ClientProfile(_name.Text.Trim(), _host.Text.Trim(), int.Parse(_port.Text), _username.Text.Trim(),
-            _fingerprint.Text.Trim(), int.Parse(_relayPort.Text), Guid.Parse(_relayId.Text), authentication,
+            _fingerprint.Text.Trim(), withoutVpn ? 0 : int.Parse(_relayPort.Text), withoutVpn ? Guid.Empty : Guid.Parse(_relayId.Text), authentication,
             authentication == AuthenticationKind.PrivateKey ? _keyPath.Text.Trim() : null,
             _ipv4.Text.Trim(), _ipv6.Text.Trim(), _dns.Text.Trim(), saved?.Password, saved?.Passphrase, _ipv4Only.Checked);
-        profile.Validate();
+        profile.Validate(withoutVpn);
         return profile;
     }
 
@@ -225,25 +230,16 @@ internal sealed class MainForm : Form
         catch (Exception error) { ShowError("Не удалось удалить профиль", error); }
     }
 
-    private async Task ConnectAsync()
+    private async Task ConnectAsync(bool withoutVpn = false)
     {
         byte[]? key = null;
         try
         {
-            var profile = ReadProfile();
-            if (profile.Authentication == AuthenticationKind.PrivateKey)
-            {
-                if (string.IsNullOrWhiteSpace(profile.PrivateKeyPath))
-                    throw new ArgumentException("Выберите файл закрытого SSH-ключа.");
-                await using var stream = new FileStream(profile.PrivateKeyPath!, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, true);
-                if (stream.Length is <= 0 or > 262144)
-                    throw new InvalidDataException("Размер файла ключа должен быть от 1 до 262144 байт.");
-                key = new byte[checked((int)stream.Length)];
-                await stream.ReadExactlyAsync(key);
-            }
+            var profile = ReadProfile(withoutVpn);
+            key = await profile.ReadPrivateKeyAsync();
             var credentials = profile.CreateCredentials(key, _password.Text, _passphrase.Text);
             await _connect(new ConnectRequest(profile.ToSshProfile(), profile.RelayUserId, profile.Ipv4Address,
-                profile.Ipv6Address, profile.DnsServer, credentials, profile.Ipv4Only));
+                profile.Ipv6Address, profile.DnsServer, credentials, profile.Ipv4Only, WithoutVpn: withoutVpn));
         }
         catch (Exception error) { ShowError("Не удалось подключиться", error); }
         finally

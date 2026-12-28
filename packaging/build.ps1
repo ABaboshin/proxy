@@ -74,9 +74,22 @@ try {
         $wixSource = Get-VerifiedArchive 'wix-5.0.2-source.zip' `
             'https://codeload.github.com/wixtoolset/wix/zip/refs/tags/v5.0.2' `
             '82A2297BE4FAC7E5CA771DAF9B10B1719CCA896045AB1510CF769CC333F48034'
+        $ultraVnc = Get-VerifiedArchive 'UltraVNC_1832.zip' `
+            'https://uvnc.eu/download/1800/UltraVNC_1832.zip' `
+            '8984E920169238DE2A878CA3AF71B7B8AC4FEB3BBE295916DCD3FF1219456AAD'
+        $ultraVncSource = Get-VerifiedArchive 'UltraVNC-1.8.3.2-source.zip' `
+            'https://codeload.github.com/ultravnc/UltraVNC/zip/c757708e83b6c8249a1cdc9b9c0427c4e72f1c21' `
+            'F6C0B6D86566EAB8CB6AF1B74DC3F0856E303C98ACA09E16FFD049E7A09DB329'
         $unpacked = Join-Path $work 'archives'
         Expand-Archive -LiteralPath $singBox -DestinationPath $unpacked
         Expand-Archive -LiteralPath $wintun -DestinationPath $unpacked
+        $vncUnpacked = Join-Path $unpacked 'ultravnc'
+        Expand-Archive -LiteralPath $ultraVnc -DestinationPath $vncUnpacked
+        $vncDirectory = Join-Path $tray 'vnc'
+        New-Item -ItemType Directory -Path $vncDirectory | Out-Null
+        foreach ($binary in @('winvnc.exe', 'vncviewer.exe', 'vnchooks.dll', 'ddengine64.dll')) {
+            Copy-Item -LiteralPath (Join-Path $vncUnpacked "x64\$binary") -Destination $vncDirectory
+        }
         $singRoot = Join-Path $unpacked 'sing-box-1.14.9-windows-amd64'
         $wintunRoot = Join-Path $unpacked 'wintun'
         Copy-Item -LiteralPath (Join-Path $singRoot 'sing-box.exe') -Destination $service
@@ -89,6 +102,8 @@ try {
         Copy-Item -LiteralPath $sshLicense -Destination (Join-Path $licenses 'SSH.NET-LICENSE.txt')
         Copy-Item -LiteralPath $wixLicense -Destination (Join-Path $licenses 'WiX-LICENSE.txt')
         Copy-Item -LiteralPath $wixSource -Destination (Join-Path $licenses 'WiX-5.0.2-source.zip')
+        Copy-Item -LiteralPath $gpl -Destination (Join-Path $licenses 'UltraVNC-LICENSE.txt')
+        Copy-Item -LiteralPath $ultraVncSource -Destination (Join-Path $licenses 'UltraVNC-1.8.3.2-source.zip')
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'THIRD-PARTY-NOTICES.txt') -Destination $licenses
 
         $assets = Get-Content -LiteralPath (Join-Path $root 'src\Proxy.Tray\obj\project.assets.json') -Raw | ConvertFrom-Json

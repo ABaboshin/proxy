@@ -13,12 +13,19 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import libbox.*
+import java.net.Socket
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class ProxyVpnService : VpnService() {
     companion object {
+        @Volatile private var running: ProxyVpnService? = null
+
+        internal fun protectViewerSocket(socket: Socket) {
+            running?.let { check(it.protect(socket)) { "Не удалось исключить VNC SSH-соединение из VPN." } }
+        }
+
         const val ACTION_CONNECT = "io.github.ababoshin.proxy.CONNECT"
         const val ACTION_DISCONNECT = "io.github.ababoshin.proxy.DISCONNECT"
         const val EXTRA_PROFILE = "profile"
@@ -40,6 +47,7 @@ class ProxyVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        running = this
         notifications.createNotificationChannel(NotificationChannel(
             SERVICE_CHANNEL, "Подключение VPN", NotificationManager.IMPORTANCE_LOW
         ))
@@ -204,6 +212,7 @@ class ProxyVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        if (running === this) running = null
         generation.incrementAndGet()
         healthCheck?.let(main::removeCallbacks)
         worker.execute { cleanup() }

@@ -85,6 +85,11 @@ class MainActivity : Activity() {
         disconnect = addButton(content, "Отключить") {
             startService(Intent(this, ProxyVpnService::class.java).setAction(ProxyVpnService.ACTION_DISCONNECT))
         }
+        addButton(content, "Подключиться к VNC…") {
+            startActivity(Intent(this, VncActivity::class.java).apply {
+                profiles.getOrNull(editingIndex)?.let { putExtra("profile", it.name) }
+            })
+        }
         addButton(content, "Скопировать журнал") {
             val clipboard = getSystemService(ClipboardManager::class.java)
             clipboard.setPrimaryClip(ClipData.newPlainText("Журнал Proxy", ConnectionLog.text()))
