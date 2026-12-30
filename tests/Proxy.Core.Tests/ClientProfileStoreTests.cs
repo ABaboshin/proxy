@@ -44,6 +44,49 @@ public sealed class ClientProfileStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task ReloadReplacesSavedProfilesFromConfigurationWithoutAnInstallationChange()
+    {
+        var seed = new ClientProfileStore(_seed);
+        var user = new ClientProfileStore(_user);
+        await seed.SaveAsync([Profile("Первый")]);
+        await user.LoadAsync(_seed, "install-1");
+        await user.SaveAsync([Profile("Изменённый"), Profile("Дополнительный")]);
+        var updated = Profile("Обновлённый") with { Host = "updated.example.com", Password = "updated password" };
+        await seed.SaveAsync([updated]);
+
+        Assert.Equal(updated, Assert.Single(await user.ReloadAsync(_seed, "install-1")));
+        Assert.Equal(updated, Assert.Single(await ClientProfileStore.ReadAsync(_user)));
+        await user.SaveAsync([updated with { Name = "После обновления" }]);
+        Assert.Equal("После обновления",
+            Assert.Single(await new ClientProfileStore(_user).LoadAsync(_seed, "install-1")).Name);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedReloadPreservesSavedProfilesAndInstallationIdentity(bool missingFile)
+    {
+        var seed = new ClientProfileStore(_seed);
+        var user = new ClientProfileStore(_user);
+        var original = Profile("Сохранённый");
+        await seed.SaveAsync([original]);
+        await user.LoadAsync(_seed, "install-1");
+        if (missingFile)
+            File.Delete(_seed);
+        else
+            await File.WriteAllTextAsync(_seed, """{"profiles":[],"unexpected":true}""");
+
+        if (missingFile)
+            await Assert.ThrowsAsync<FileNotFoundException>(() => user.ReloadAsync(_seed, "install-2"));
+        else
+            await Assert.ThrowsAsync<JsonException>(() => user.ReloadAsync(_seed, "install-2"));
+        Assert.Equal(original, Assert.Single(await ClientProfileStore.ReadAsync(_user)));
+        await user.SaveAsync([original with { Name = "После ошибки" }]);
+        Assert.Equal("После ошибки",
+            Assert.Single(await new ClientProfileStore(_user).LoadAsync(_seed, "install-1")).Name);
+    }
+
+    [Fact]
     public async Task NewInstallationReplacesProfilesButPreservesSubsequentEdits()
     {
         var seed = new ClientProfileStore(_seed);

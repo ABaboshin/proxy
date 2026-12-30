@@ -104,13 +104,20 @@ internal sealed class ClientProfileStore(string path)
                 return saved.Profiles.ToArray();
             }
         }
-        var initial = await ReadAsync(initialPath);
-        _installationId = installationId;
-        await SaveAsync(initial);
-        return initial;
+        return await ReloadAsync(initialPath, installationId);
     }
 
-    public async Task SaveAsync(IReadOnlyList<ClientProfile> profiles)
+    public async Task<IReadOnlyList<ClientProfile>> ReloadAsync(string initialPath, string? installationId = null)
+    {
+        var profiles = await ReadAsync(initialPath);
+        await SaveAsync(profiles, installationId);
+        _installationId = installationId;
+        return profiles;
+    }
+
+    public Task SaveAsync(IReadOnlyList<ClientProfile> profiles) => SaveAsync(profiles, _installationId);
+
+    private async Task SaveAsync(IReadOnlyList<ClientProfile> profiles, string? installationId)
     {
         Validate(profiles);
         var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
@@ -122,7 +129,7 @@ internal sealed class ClientProfileStore(string path)
             await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
             {
                 created = true;
-                await JsonSerializer.SerializeAsync(stream, new ClientConfiguration(profiles, _installationId), Options);
+                await JsonSerializer.SerializeAsync(stream, new ClientConfiguration(profiles, installationId), Options);
             }
             File.Move(temporary, path, overwrite: true);
             created = false;

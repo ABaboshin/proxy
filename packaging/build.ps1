@@ -1,13 +1,20 @@
 param(
     [string]$ConfigurationFile = (Join-Path $PSScriptRoot 'connection.json'),
-    [string]$OutputPath = (Join-Path $PSScriptRoot '..\artifacts\Proxy.msi')
+    [string]$OutputPath,
+    [switch]$ConfigurationOnly
 )
+
+if ($ConfigurationOnly) {
+    $updaterParameters = @{ ConfigurationFile = $ConfigurationFile }
+    if ($PSBoundParameters.ContainsKey('OutputPath')) { $updaterParameters.OutputPath = $OutputPath }
+    & (Join-Path $PSScriptRoot 'build-configuration.ps1') @updaterParameters
+    return
+}
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 $configuration = (Resolve-Path -LiteralPath $ConfigurationFile).Path
-$output = [IO.Path]::GetFullPath($OutputPath)
 $artifactDirectory = Join-Path $root 'artifacts'
 $downloads = Join-Path $artifactDirectory 'downloads'
 $work = Join-Path (Join-Path $artifactDirectory 'work') ([Guid]::NewGuid().ToString('N'))
@@ -15,6 +22,23 @@ $work = Join-Path (Join-Path $artifactDirectory 'work') ([Guid]::NewGuid().ToStr
 function Invoke-Dotnet {
     & dotnet @args
     if ($LASTEXITCODE -ne 0) { throw "dotnet failed with exit code $LASTEXITCODE." }
+}
+
+function Update-PatchVersion([string]$ProjectPath) {
+    $project = [IO.File]::ReadAllText($ProjectPath)
+    $versions = [regex]::Matches($project, '<Version>\s*(?<version>\d+\.\d+\.\d+)\s*</Version>')
+    if ($versions.Count -ne 1) {
+        throw 'The service project must define exactly one major.minor.patch Version.'
+    }
+    $match = $versions[0].Groups['version']
+    $previous = [Version]::Parse($match.Value)
+    if ($previous.Major -gt 255 -or $previous.Minor -gt 255 -or $previous.Build -ge 65535) {
+        throw 'The next version would exceed Windows Installer version limits (255.255.65535).'
+    }
+    $next = '{0}.{1}.{2}' -f $previous.Major, $previous.Minor, ($previous.Build + 1)
+    $updated = $project.Remove($match.Index, $match.Length).Insert($match.Index, $next)
+    [IO.File]::WriteAllText($ProjectPath, $updated, (New-Object Text.UTF8Encoding($false)))
+    return $next
 }
 
 function Get-VerifiedArchive([string]$Name, [string]$Url, [string]$Sha256) {
@@ -38,6 +62,12 @@ function Get-VerifiedArchive([string]$Name, [string]$Url, [string]$Sha256) {
     return $path
 }
 
+$version = Update-PatchVersion (Join-Path $root 'src\Proxy.Service\Proxy.Service.csproj')
+if ([string]::IsNullOrWhiteSpace($OutputPath)) {
+    $OutputPath = Join-Path $artifactDirectory "proxy.$version.msi"
+}
+$output = [IO.Path]::GetFullPath($OutputPath)
+Write-Host "Building Proxy $version"
 New-Item -ItemType Directory -Force -Path $downloads, $work, (Split-Path -Parent $output) | Out-Null
 try {
     Push-Location $root
@@ -136,11 +166,14 @@ try {
             }
         }
 
-        $stagedMsi = Join-Path $work 'Proxy.msi'
+        $stagedMsi = Join-Path $work "proxy.$version.msi"
         Invoke-Dotnet tool run wix build 'packaging\Proxy.wxs' -arch x64 -ext $utilExtension `
-            -d "ServiceDir=$service" -d "TrayDir=$tray" -pdbtype none -o $stagedMsi
+            -d "ServiceDir=$service" -d "TrayDir=$tray" -d "ProductVersion=$version" -pdbtype none -o $stagedMsi
         Move-Item -LiteralPath $stagedMsi -Destination $output -Force
         Write-Host "MSI created: $output"
+        & (Join-Path $PSScriptRoot 'build-configuration.ps1') -ConfigurationFile $configurationSnapshot `
+            -OutputPath (Join-Path (Split-Path -Parent $output) 'Proxy.Configuration.exe') `
+            -ValidatorPath (Join-Path $tray 'Proxy.Tray.exe')
     }
     finally { Pop-Location }
 }

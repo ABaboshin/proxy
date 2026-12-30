@@ -167,9 +167,47 @@ saved values. After each installation or upgrade, the bundled configuration
 replaces **all** of each user's saved profiles and credentials when that user
 next starts the tray. Changes made in the tray persist between installations.
 Close all running tray instances before installing. The user's profile file is
-`%APPDATA%\Proxy\profiles.json`. Editing the bundled configuration requires
-rebuilding and reinstalling the MSI. The relay UUID in the selected profile
+`%APPDATA%\Proxy\profiles.json`. The **Обновить** button before **Новый** rereads
+`connection.json` beside the tray executable and replaces all saved profiles
+and credentials, discarding unsaved form edits. It preserves the selected
+profile by name when possible and does not change an active connection.
+If the file cannot be read or validated, existing profiles are kept and an
+error is shown. Editing the installed file may require administrator rights;
+use the standalone updater below to distribute configuration changes. The relay UUID in the selected profile
 must match a user configured on the remote sing-box relay.
+
+### Distributing configuration updates separately
+
+The full packaging build also produces `artifacts\Proxy.Configuration.exe`.
+To rebuild only this small configuration updater, without rebuilding the MSI
+or downloading its bundled applications:
+
+```powershell
+.\packaging\build.ps1 -ConfigurationOnly -ConfigurationFile C:\private\connection.json
+# Or choose the updater output explicitly:
+.\packaging\build-configuration.ps1 -ConfigurationFile C:\private\connection.json -OutputPath C:\private\Proxy.Configuration.exe
+```
+
+The build validates the configuration with the tray's existing validator and
+embeds an exact snapshot in the EXE. The updater uses Windows' built-in .NET
+Framework 4.x; it does not bundle another runtime. It requests administrator
+permission and confirmation, finds the installed tray directory using the
+64-bit `HKLM\Software\Proxy\TrayDirectory` registry value, and atomically
+replaces **only** the existing `connection.json`, preserving its permissions.
+It refuses missing installations and filesystem redirections. It does not
+install/restart the service, replace program files, change registry values,
+or modify per-user profiles. There is no arbitrary destination switch.
+
+After running the updater, click **Обновить** in the Windows tray window to
+replace saved profiles with the new configuration. Active connections remain
+unchanged until reconnected. Older tray versions without this button need an
+application upgrade to reload the configuration this way. An MSI repair or
+upgrade may restore the configuration bundled with that MSI.
+
+**The updater contains the configuration and its plaintext secrets.** Keep it
+private, like the MSI; do not upload it publicly. It is not code-signed by this
+build, so Windows may show an unknown-publisher warning. Distribute it only
+through a trusted channel. Exit codes: `0` updated, `1` error, `2` cancelled.
 
 **The bundled VLESS UUID, SSH passwords, and key passphrases are credentials.**
 When configured, they are stored in plaintext in the Git-ignored JSON, the MSI,
@@ -183,7 +221,13 @@ Build on Windows with the .NET 10 SDK:
 .\packaging\build.ps1
 ```
 
-The output is `artifacts\Proxy.msi`. Building does not install or start it.
+Each full MSI build increments the patch version stored in
+`src\Proxy.Service\Proxy.Service.csproj` before publishing (for example,
+`1.0.16` becomes `1.0.17`). The service and MSI use the same version; the
+default output is `artifacts\proxy.1.0.17.msi`, then `proxy.1.0.18.msi`, etc.
+`-OutputPath` can override the output filename. The increment is retained even
+if the build fails, so a retry advances again. Configuration-only builds do not
+increment the application version. Building does not install or start it.
 Before upgrading an installed version, disconnect and exit the tray. Stopping
 the service during an upgrade ends the session-scoped kill switch.
 Test installation, upgrade, removal, routing, and recovery **only in an
@@ -226,6 +270,11 @@ The shared Windows service still permits only one active connection: disconnect
 before switching modes. **Отключить** closes either mode. In SSH-only mode,
 exiting/signing out of the owning tray or losing SSH also closes the SSH session
 and remote access, without blocking or changing the ordinary network connection.
+If a lost SSH connection causes an SSH connection error while closing, the
+error is logged and reconnection is permitted even though cleanup could not be
+confirmed; old reverse ports may remain accessible until the SSH server detects
+the lost session. Other cleanup failures remain errors. This exception does not
+relax the normal VPN mode's protection and cleanup requirements.
 In normal VPN mode, exiting the tray still leaves the system proxy running.
 The existing **Proxy VNC** viewer helper works with either mode.
 
@@ -376,7 +425,50 @@ Set-Location .\android
 .\gradlew.bat testDebugUnitTest assembleDebug
 ```
 
-The generated debug APK is `android\app\build\outputs\apk\debug\app-debug.apk`.
+Alternatively, put machine-local paths in the Git-ignored
+`android\local.properties` (use `key=value`, without spaces around `=`, and
+double each Windows backslash):
+
+```properties
+sdk.dir=C:\\Android\\Sdk
+java.home=C:\\Java\\jdk-17
+ndk.dir=C:\\Android\\android-ndk-r27c
+go.path=C:\\GoWorkspace
+go.cache=C:\\GoCache
+singbox.source=C:\\Sources\\sing-box
+```
+
+These directories must already exist. `go.path` is the Go workspace containing
+`bin\gomobile.exe` and `bin\gobind.exe`, not the Go installation directory.
+`go.cache` is optional. The Windows Gradle wrapper reads `java.home`, and
+Gradle reads `sdk.dir`. `build-libbox.ps1` loads all these paths into its
+process environment, overriding matching environment variables; a supplied
+`-SingBoxSource` still overrides `singbox.source`. Without local settings,
+the existing environment-variable setup continues to work.
+
+With the local paths configured, no environment setup or source argument is
+needed:
+
+```powershell
+.\android\build-libbox.ps1
+.\android\gradlew.bat -p .\android testDebugUnitTest assembleDebug
+```
+
+Keep the referenced tool/source directories available; deleting a session-local
+toolchain requires updating the paths.
+The native build launches gomobile with an explicit child environment excluding
+Windows' hidden drive-directory entries (names beginning with `=`), which the
+pinned gomobile version otherwise rejects. Other build variables are retained;
+the parent shell's hidden entries are not modified.
+
+The generated debug APK includes its version in the filename, for example
+`android\app\build\outputs\apk\debug\app-debug.1.0.4.apk`.
+Each Gradle invocation that builds the Android app increments the patch version
+and `versionCode` once, using the tracked `android\version.properties` file
+(for example, `1.0.3`/`4` becomes `1.0.4`/`5`). Multiple variants or tasks in
+one invocation share that version. This includes unit-test builds that reach
+`preBuild`; commands such as `help` or `clean` alone do not increment it.
+The reserved version is retained if a later build step fails.
 It uses the Android debug signing key and is not suitable for stable
 distribution. Use a securely held, user-controlled release signing key for
 updates. The native library includes ARM64 and x86-64, not 32-bit devices.

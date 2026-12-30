@@ -103,6 +103,96 @@ public class ConnectionCoordinatorTests
         Assert.DoesNotContain("route", operations.Events);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WithoutVpnSshCloseConnectionFailureIsLoggedAndAllowsReconnection(bool detectSshLoss)
+    {
+        using var endpoints = new RemoteListeners();
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        Assert.Equal(ConnectionState.Connected,
+            (await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId)).State);
+        operations.Tunnel.DisposeError = new AggregateException(
+            new SshConnectionException("private credential", DisconnectReason.None),
+            new SshConnectionException("private credential", DisconnectReason.None));
+        ServiceStatus disconnected;
+        if (detectSshLoss)
+        {
+            operations.Tunnel.Connected = false;
+            disconnected = await WaitForState(coordinator, ConnectionState.Disconnected);
+        }
+        else
+            disconnected = await coordinator.DisconnectAsync(CancellationToken.None);
+        Assert.False(disconnected.KillSwitchArmed);
+        Assert.Null(disconnected.ReversePorts);
+        Assert.Equal(0, disconnected.RemoteAccessOwnerProcessId);
+        Assert.Contains("повторное подключение разрешено", disconnected.Error);
+        var log = await coordinator.LogAsync(CancellationToken.None);
+        Assert.Contains("AggregateException -> SshConnectionException, причина None -> SshConnectionException, причина None", log);
+        Assert.DoesNotContain("private credential", log);
+
+        operations.Tunnel.DisposeError = null;
+        operations.Tunnel.Connected = true;
+        try
+        {
+            var reconnected = await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId);
+            Assert.Equal(ConnectionState.Connected, reconnected.State);
+            Assert.Null(reconnected.Error);
+        }
+        finally { await coordinator.DisconnectAsync(CancellationToken.None); }
+        Assert.DoesNotContain("arm", operations.Events);
+        Assert.DoesNotContain("route", operations.Events);
+    }
+
+    [Fact]
+    public async Task WithoutVpnStartupFailureWithSshCloseConnectionFailureAllowsReconnection()
+    {
+        using var endpoints = new RemoteListeners();
+        var operations = new FakeOperations { ReverseError = new InvalidOperationException() };
+        operations.Tunnel.DisposeError = new SshConnectionException("private credential", DisconnectReason.None);
+        var coordinator = new ConnectionCoordinator(operations);
+        var failed = await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId);
+        Assert.Equal(ConnectionState.Disconnected, failed.State);
+        Assert.Contains("открытие обратных портов", failed.Error);
+        Assert.Contains("Ошибка закрытия SSH без VPN", await coordinator.LogAsync(CancellationToken.None));
+        operations.ReverseError = null;
+        operations.Tunnel.DisposeError = null;
+        try
+        {
+            Assert.Equal(ConnectionState.Connected,
+                (await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId)).State);
+        }
+        finally { await coordinator.DisconnectAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task WithoutVpnMixedCleanupFailureRemainsFaulted()
+    {
+        using var endpoints = new RemoteListeners();
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        await coordinator.ConnectAsync(endpoints.Request(), CancellationToken.None, Environment.ProcessId);
+        operations.Tunnel.DisposeError = new AggregateException(
+            new SshConnectionException("connection failed", DisconnectReason.None), new InvalidOperationException());
+        var status = await coordinator.DisconnectAsync(CancellationToken.None);
+        Assert.Equal(ConnectionState.Faulted, status.State);
+        Assert.Contains("InvalidOperationException", status.Error);
+    }
+
+    [Fact]
+    public async Task VpnSshCloseConnectionFailureKeepsProtectionArmed()
+    {
+        var operations = new FakeOperations();
+        var coordinator = new ConnectionCoordinator(operations);
+        await coordinator.ConnectAsync(Request(), CancellationToken.None);
+        operations.Tunnel.DisposeError = new SshConnectionException("connection failed", DisconnectReason.None);
+        var status = await coordinator.DisconnectAsync(CancellationToken.None);
+        Assert.Equal(ConnectionState.Blocked, status.State);
+        Assert.True(status.KillSwitchArmed);
+        Assert.DoesNotContain("disarm", operations.Events);
+    }
+
     [Fact]
     public async Task WithoutVpnClosesSshWhenTheOwningTrayListenersDisappear()
     {
@@ -728,10 +818,16 @@ public class ConnectionCoordinatorTests
         public void StopReverseAccess() { Ports = null; ReverseStopped = true; }
         public volatile bool Connected = true;
         public volatile Exception? Error;
+        public Exception? DisposeError;
         public bool IsConnected => Connected;
         public uint LocalPort => HasLocalRelay ? 12345u : throw new InvalidOperationException("No relay in SSH-only mode.");
         public Exception? LastError => Error;
-        public void Dispose() => events.Add("stop-ssh");
+        public void Dispose()
+        {
+            events.Add("stop-ssh");
+            if (DisposeError is not null)
+                throw DisposeError;
+        }
     }
     private sealed class FakeRouting(List<string> events) : IProtectedRouting
     {

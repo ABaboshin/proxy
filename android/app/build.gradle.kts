@@ -1,7 +1,23 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val versionFile = rootProject.file("version.properties")
+val savedVersion = Properties().apply { versionFile.inputStream().use { load(it) } }
+val versionParts = savedVersion.getProperty("versionName").orEmpty().split('.')
+require(versionParts.size == 3 && versionParts.all { (it.toIntOrNull() ?: -1) >= 0 }) {
+    "version.properties must contain versionName=major.minor.patch."
+}
+val patch = versionParts[2].toInt()
+require(patch < Int.MAX_VALUE) { "Android patch version is exhausted." }
+val previousCode = savedVersion.getProperty("versionCode")?.toIntOrNull()
+    ?: error("version.properties must contain an integer versionCode.")
+require(previousCode in 1 until 2_100_000_000) { "Android versionCode is outside the supported update range." }
+val nextVersionName = "${versionParts[0]}.${versionParts[1]}.${patch + 1}"
+val nextVersionCode = previousCode + 1
 
 android {
     namespace = "io.github.ababoshin.proxy"
@@ -11,8 +27,8 @@ android {
         applicationId = "io.github.ababoshin.proxy"
         minSdk = 31
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = nextVersionCode
+        versionName = nextVersionName
     }
 
     compileOptions {
@@ -23,6 +39,21 @@ android {
     packaging.resources.excludes += "META-INF/versions/*/OSGI-INF/MANIFEST.MF"
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/privateAssets"))
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/licenseAssets"))
+}
+
+android.applicationVariants.all {
+    outputs.withType<com.android.build.gradle.api.ApkVariantOutput>().configureEach {
+        outputFileName = outputFileName.removeSuffix(".apk") + ".$nextVersionName.apk"
+    }
+}
+
+val incrementVersion by tasks.registering {
+    group = "build"
+    description = "Reserve the next Android patch version and versionCode."
+    doLast {
+        versionFile.writeText("versionCode=$nextVersionCode\nversionName=$nextVersionName\n")
+        logger.lifecycle("Android version: $nextVersionName (versionCode $nextVersionCode)")
+    }
 }
 
 val jschLicense by configurations.creating { isTransitive = false }
@@ -61,7 +92,7 @@ val bundleLicenseNotices by tasks.registering(Copy::class) {
         }
     }
 }
-tasks.named("preBuild").configure { dependsOn(bundleConnectionConfiguration, bundleLicenseNotices) }
+tasks.named("preBuild").configure { dependsOn(incrementVersion, bundleConnectionConfiguration, bundleLicenseNotices) }
 
 dependencies {
     implementation(files("libs/libbox.aar"))

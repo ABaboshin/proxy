@@ -20,11 +20,13 @@ internal sealed class MainForm : Form
     private readonly Button _connectButton = new() { Text = "Подключить", AutoSize = true };
     private readonly Button _connectWithoutVpnButton = new() { Text = "Подключить без VPN", AutoSize = true };
     private readonly Button _disconnectButton = new() { Text = "Отключить", AutoSize = true };
+    private readonly Button _refreshButton = new() { Text = "Обновить", AutoSize = true };
     private List<ClientProfile> _items = [];
     private bool _updating;
     private bool _ready;
 
-    internal MainForm(ClientProfileStore store, Func<ConnectRequest, Task> connect, Func<Task> disconnect, Func<Task<string>> getLog)
+    internal MainForm(ClientProfileStore store, Func<ConnectRequest, Task> connect, Func<Task> disconnect,
+        Func<Task<string>> getLog, Func<Task> reloadProfiles)
     {
         _store = store;
         _connect = connect;
@@ -82,6 +84,7 @@ internal sealed class MainForm : Form
         root.Controls.Add(fields);
 
         var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
+        buttons.Controls.Add(_refreshButton);
         AddButton(buttons, "Новый", (_, _) => NewProfile());
         AddButton(buttons, "Сохранить профиль", async (_, _) => await SaveAsync());
         AddButton(buttons, "Удалить профиль", async (_, _) => await DeleteAsync());
@@ -97,14 +100,19 @@ internal sealed class MainForm : Form
         _connectButton.Click += async (_, _) => await ConnectAsync();
         _connectWithoutVpnButton.Click += async (_, _) => await ConnectAsync(withoutVpn: true);
         _disconnectButton.Click += async (_, _) => await _disconnect();
+        _refreshButton.Click += async (_, _) => await reloadProfiles();
         NewProfile();
     }
 
-    internal async Task LoadProfilesAsync(string initialPath, string? installationId = null)
+    internal async Task LoadProfilesAsync(string initialPath, string? installationId = null, bool reloadFromConfiguration = false)
     {
-        _items = (await _store.LoadAsync(initialPath, installationId)).ToList();
+        var selectedName = _profiles.SelectedIndex >= 0 ? _items[_profiles.SelectedIndex].Name : null;
+        _items = (reloadFromConfiguration
+            ? await _store.ReloadAsync(initialPath, installationId)
+            : await _store.LoadAsync(initialPath, installationId)).ToList();
         _ready = true;
-        RefreshProfiles(_items.FirstOrDefault()?.Name);
+        RefreshProfiles(_items.FirstOrDefault(profile =>
+            string.Equals(profile.Name, selectedName, StringComparison.OrdinalIgnoreCase))?.Name ?? _items.FirstOrDefault()?.Name);
     }
 
     internal void UpdateStatus(ServiceStatus? status, bool connecting, bool disconnecting, bool loading, bool serviceUnavailable)
@@ -124,6 +132,7 @@ internal sealed class MainForm : Form
         _connectButton.Enabled = _ready && !connecting && !disconnecting && !loading && !serviceUnavailable &&
                                  status?.State == ConnectionState.Disconnected;
         _connectWithoutVpnButton.Enabled = _connectButton.Enabled;
+        _refreshButton.Enabled = !connecting && !disconnecting && !loading;
         _disconnectButton.Enabled = !disconnecting && (connecting || serviceUnavailable ||
             status?.State is ConnectionState.Connecting or ConnectionState.Connected or ConnectionState.Disconnecting or
                 ConnectionState.Blocked or ConnectionState.Faulted);

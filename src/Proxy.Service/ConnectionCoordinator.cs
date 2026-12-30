@@ -264,6 +264,14 @@ internal sealed class ConnectionCoordinator
         }
     }
 
+    private static bool IsSshConnectionCleanupFailure(Exception error) => error switch
+    {
+        SshConnectionException => true,
+        AggregateException aggregate when aggregate.InnerExceptions.Count > 0 =>
+            aggregate.InnerExceptions.All(IsSshConnectionCleanupFailure),
+        _ => false
+    };
+
     private static string RedactCredentials(string text, ConnectRequest request)
     {
         foreach (var secret in new[] { request.RelayUserId.ToString(), request.Credentials.Password, request.Credentials.Passphrase })
@@ -288,7 +296,7 @@ internal sealed class ConnectionCoordinator
             AppendLog("Отключение начато.");
             var started = Stopwatch.GetTimestamp();
             _monitorCancellation?.Cancel();
-            await StopComponentsAsync().ConfigureAwait(false);
+            var sshWarning = await StopComponentsAsync().ConfigureAwait(false);
             if (_cleanupError is not null)
             {
                 _state = _filterStateUnknown || _withoutVpn ? ConnectionState.Faulted : ConnectionState.Blocked;
@@ -309,10 +317,12 @@ internal sealed class ConnectionCoordinator
                 _profile = null;
                 _remoteAccessOwnerProcessId = 0;
                 _remoteAccessRequest = null;
-                _error = null;
+                _error = sshWarning;
                 PublishStatus();
                 AppendLog("Disconnected.");
-                AppendLog($"Отключение завершено за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс; защита выключена, SSH и маршрутизация Proxy отключены.");
+                AppendLog(sshWarning is null
+                    ? $"Отключение завершено за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс; защита выключена, SSH и маршрутизация Proxy отключены."
+                    : $"Отключение завершено за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс; повторное подключение разрешено, завершение SSH не подтверждено.");
             }
             catch (Exception error)
             {
@@ -506,20 +516,21 @@ internal sealed class ConnectionCoordinator
         _state = ConnectionState.Disconnecting;
         _error = error;
         PublishStatus();
-        await StopComponentsAsync().ConfigureAwait(false);
+        var sshWarning = await StopComponentsAsync().ConfigureAwait(false);
         _state = _cleanupError is null ? ConnectionState.Disconnected : ConnectionState.Faulted;
         if (_cleanupError is null) _profile = null;
-        _error = _cleanupError ?? error;
+        _error = _cleanupError ?? sshWarning ?? error;
         _monitorCancellation?.Dispose();
         _monitorCancellation = null;
         PublishStatus();
-        AppendLog(_cleanupError is null
+        AppendLog(_cleanupError is null && sshWarning is null
             ? "Подключение без VPN завершено; маршруты, настройки DNS и брандмауэр не изменялись."
-            : "Завершение SSH без VPN не подтверждено; проверьте службу и журнал. VPN не включался.");
+            : "Завершение SSH без VPN не подтверждено; проверьте журнал. VPN не включался.");
     }
 
-    private async Task StopComponentsAsync()
+    private async Task<string?> StopComponentsAsync()
     {
+        string? sshWarning = null;
         if (_routing is not null)
         {
             try
@@ -562,6 +573,17 @@ internal sealed class ConnectionCoordinator
                 PublishStatus();
                 AppendLog($"SSH-подключение закрыто за {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} мс.");
             }
+            catch (Exception error) when (_withoutVpn && _routing is null && _filter is null &&
+                                          !_filterStateUnknown && _cleanupError is null &&
+                                          IsSshConnectionCleanupFailure(error))
+            {
+                sshWarning = $"Ошибка закрытия SSH без VPN ({DescribeException(error)}); завершение SSH не подтверждено, повторное подключение разрешено. Проверьте журнал.";
+                AppendLog(sshWarning);
+                _tunnel = null;
+                _remoteAccessOwnerProcessId = 0;
+                _remoteAccessRequest = null;
+                PublishStatus();
+            }
             catch (Exception error)
             {
                 _cleanupError = _withoutVpn ? $"Ошибка закрытия SSH без VPN ({DescribeException(error)}); проверьте службу и журнал." :
@@ -569,6 +591,7 @@ internal sealed class ConnectionCoordinator
                 AppendLog(_cleanupError);
             }
         }
+        return sshWarning;
     }
 
     private static void Validate(ConnectRequest request, out IPAddress? dns)

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.ExceptionServices;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 
@@ -221,26 +222,21 @@ public sealed class SshTunnel : IDisposable
         _client.ErrorOccurred -= OnError;
         if (_forward is not null)
             _forward.Exception -= OnError;
-        try
-        {
-            try
-            {
-                StopReverseAccess();
-            }
-            finally { _forward?.Dispose(); }
-        }
-        finally
-        {
-            try
-            {
-                _client.Dispose();
-            }
-            finally
-            {
-                _key?.Dispose();
-            }
-        }
+        DisposeResources(StopReverseAccess, () => _forward?.Dispose(), _client.Dispose, () => _key?.Dispose());
+    }
 
+    internal static void DisposeResources(params Action[] dispose)
+    {
+        var errors = new List<Exception>();
+        foreach (var action in dispose)
+        {
+            try { action(); }
+            catch (Exception error) { errors.Add(error); }
+        }
+        if (errors.Count == 1)
+            ExceptionDispatchInfo.Capture(errors[0]).Throw();
+        if (errors.Count > 1)
+            throw new AggregateException("Could not close all SSH resources.", errors);
     }
 
     private void OnError(object? sender, ExceptionEventArgs args)

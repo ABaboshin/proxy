@@ -28,7 +28,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
     internal TrayApplicationContext()
     {
         var path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Proxy", "profiles.json");
-        _form = new MainForm(new ClientProfileStore(path), ConnectAsync, DisconnectAsync, GetLogAsync);
+        _form = new MainForm(new ClientProfileStore(path), ConnectAsync, DisconnectAsync, GetLogAsync, ReloadProfilesAsync);
         _ = _form.Handle;
         var menu = new ContextMenuStrip();
         menu.Items.Add("Профили и подключение...", null, (_, _) => ShowWindow());
@@ -65,6 +65,28 @@ internal sealed class TrayApplicationContext : ApplicationContext
             UpdateDisplay();
             await PollAsync();
         }));
+    }
+
+    private async Task ReloadProfilesAsync()
+    {
+        if (_loadingProfiles || _connecting || _disconnecting)
+            return;
+        _loadingProfiles = true;
+        UpdateDisplay();
+        try
+        {
+            await _form.LoadProfilesAsync(Path.Combine(AppContext.BaseDirectory, "connection.json"),
+                GetInstallationId(), reloadFromConfiguration: true);
+        }
+        catch (Exception error)
+        {
+            global::Proxy.Tray.MainForm.ShowError("Не удалось обновить конфигурацию профилей", error);
+        }
+        finally
+        {
+            _loadingProfiles = false;
+            UpdateDisplay();
+        }
     }
 
     private static string? GetInstallationId()

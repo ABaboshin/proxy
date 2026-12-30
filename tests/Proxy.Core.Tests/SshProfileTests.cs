@@ -2,6 +2,8 @@ using System.Net;
 using System.Reflection;
 using Proxy.Core;
 using Renci.SshNet;
+using Renci.SshNet.Common;
+using Renci.SshNet.Messages.Transport;
 
 namespace Proxy.Core.Tests;
 
@@ -59,6 +61,20 @@ public class SshProfileTests
         recording.Connected.SetResult();
         await SshTunnel.ConnectAndStartForwardAsync(client, null, CancellationToken.None);
         Assert.Equal(["connect"], recording.Events);
+    }
+
+    [Fact]
+    public void SshCleanupAttemptsAllResourcesAndPreservesMultipleFailures()
+    {
+        var events = new List<string>();
+        var sshError = new SshConnectionException("connection failed", DisconnectReason.None);
+        var otherError = new InvalidOperationException();
+        var result = Assert.Throws<AggregateException>(() => SshTunnel.DisposeResources(
+            () => { events.Add("reverse"); throw sshError; },
+            () => { events.Add("client"); throw otherError; },
+            () => events.Add("key")));
+        Assert.Equal(["reverse", "client", "key"], events);
+        Assert.Equal([sshError, otherError], result.InnerExceptions);
     }
 
     [Fact]

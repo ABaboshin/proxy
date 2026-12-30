@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <Using Include="Xunit" />
+    <Compile Include="..\..\packaging\ConfigurationUpdater\ConfigurationUpdate.cs" Link="ConfigurationUpdate.cs" />
   </ItemGroup>
 
   <ItemGroup>
